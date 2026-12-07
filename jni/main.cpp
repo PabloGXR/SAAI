@@ -11,7 +11,7 @@
 #include <string>
 #include <android/log.h>
 
-MYMOD(net.saai.saai64, SAAI64, 0.2, SAAI)
+MYMOD(net.saai.saai64, SAAI64, 0.3, SAAI)
 
 struct CVector { float x, y, z; };
 
@@ -24,6 +24,10 @@ static const uintptr_t OFF_FINDPLAYERPED   = 0x4efae0;  // FindPlayerPed
 static const uintptr_t OFF_CANSEEENTITY    = 0x595bb8;  // CPed::CanSeeEntity
 static const uintptr_t OFF_LINEOFSIGHT     = 0x5075a4;  // CWorld::GetIsLineOfSightClear
 static const uintptr_t OFF_TIMER_MS        = 0xbdc558;  // CTimer::m_snTimeInMilliseconds
+static const uintptr_t OFF_BIGMESSAGE      = 0x51c574;  // CHud::SetBigMessage
+static const uintptr_t OFF_TASK_NEW        = 0x5d7414;  // CTask::operator new
+static const uintptr_t OFF_PHONE_CTOR      = 0x5f83e8;  // CTaskComplexUseMobilePhone::CTaskComplexUseMobilePhone(int)
+static const uintptr_t OFF_ADDTASK_NONTEMP = 0x5bca60;  // CPedIntelligence::AddTaskEventResponseNonTemp
 
 static const int PED_HEALTH    = 1708;  // float
 static const int PED_TYPE      = 1824;  // int
@@ -31,6 +35,9 @@ static const int PLACEABLE_POS = 8;     // posicion simple
 static const int PLACEABLE_MAT = 24;    // puntero a CMatrix
 static const int MAT_POS       = 48;    // tx, ty, tz
 static const int PEDTYPE_COP   = 6;
+static const int PED_INTEL     = 1336;  // CPedIntelligence*
+static const int PED_VEHICLE   = 1800;  // CVehicle*
+static const int PHONE_TASK_SIZE = 48;  // sizeof(CTaskComplexUseMobilePhone)
 
 static uintptr_t gBase = 0;
 static void* gHandle = nullptr;
@@ -47,6 +54,8 @@ static struct {
     float sightArc = 2.4f;
     int lineOfSight = 1;
     int logZones = 1;
+    int phoneAnim = 1;
+    int screenMessages = 1;
     int maxLogLines = 3000;
 } cfg;
 
@@ -90,7 +99,7 @@ static char* Trim(char* s) {
 
 static const char* DEFAULT_INI =
     "[General]\n"
-    "Version=2\n"
+    "Version=3\n"
     "Enabled=1\n"
     "\n"
     "[Witness]\n"
@@ -106,7 +115,13 @@ static const char* DEFAULT_INI =
     "SightArc=2.4\n"
     "; 1 = las paredes bloquean la vista\n"
     "LineOfSight=1\n"
-    "LogZones=1\n";
+    "LogZones=1\n"
+    "\n"
+    "[Visual]\n"
+    "; 1 = el testigo hace la animacion de hablar por telefono\n"
+    "PhoneAnim=1\n"
+    "; 1 = avisos en pantalla (testigo llamando, llamada completada, etc.)\n"
+    "ScreenMessages=1\n";
 
 static void LoadConfig() {
     std::string path = gCfgDir + "/SAAI64.ini";
@@ -120,7 +135,7 @@ static void LoadConfig() {
             *eq = 0;
             char* key = Trim(line);
             char* val = Trim(eq + 1);
-            if (!strcasecmp(key, "Version")) hasV2 = (atoi(val) >= 2);
+            if (!strcasecmp(key, "Version")) hasV2 = (atoi(val) >= 3);
             else if (!strcasecmp(key, "Enabled")) cfg.enabled = atoi(val);
             else if (!strcasecmp(key, "RequireWitness")) cfg.requireWitness = atoi(val);
             else if (!strcasecmp(key, "CallDelayMs")) cfg.callDelayMs = atoi(val);
@@ -129,6 +144,8 @@ static void LoadConfig() {
             else if (!strcasecmp(key, "SightArc")) cfg.sightArc = (float)atof(val);
             else if (!strcasecmp(key, "LineOfSight")) cfg.lineOfSight = atoi(val);
             else if (!strcasecmp(key, "LogZones")) cfg.logZones = atoi(val);
+            else if (!strcasecmp(key, "PhoneAnim")) cfg.phoneAnim = atoi(val);
+            else if (!strcasecmp(key, "ScreenMessages")) cfg.screenMessages = atoi(val);
         }
         fclose(f);
     }
@@ -136,6 +153,7 @@ static void LoadConfig() {
         // ini viejo o inexistente: se reescribe con los valores nuevos
         cfg.requireWitness = 1; cfg.callDelayMs = 4000; cfg.witnessRadius = 25.0f;
         cfg.copRadius = 40.0f; cfg.sightArc = 2.4f; cfg.lineOfSight = 1; cfg.logZones = 1;
+        cfg.phoneAnim = 1; cfg.screenMessages = 1;
         FILE* w = fopen(path.c_str(), "w");
         if (w) { fputs(DEFAULT_INI, w); fclose(w); }
     }
@@ -163,6 +181,15 @@ static GetZoneInfo_t GetZoneInfo_fn = nullptr;
 static FindPlayerPed_t FindPlayerPed_fn = nullptr;
 static CanSeeEntity_t CanSeeEntity_fn = nullptr;
 static LineOfSight_t LineOfSight_fn = nullptr;
+
+typedef void (*BigMessage_t)(uint16_t*, uint16_t);
+typedef void* (*TaskNew_t)(size_t);
+typedef void (*PhoneCtor_t)(void*, int);
+typedef void (*AddTask_t)(void*, void*, bool);
+static BigMessage_t BigMessage_fn = nullptr;
+static TaskNew_t TaskNew_fn = nullptr;
+static PhoneCtor_t PhoneCtor_fn = nullptr;
+static AddTask_t AddTaskNonTemp_fn = nullptr;
 
 static void GetZoneLabel(const CVector& pos, char out[9]) {
     out[0] = 0;
@@ -229,6 +256,44 @@ static void GetPos(const void* ent, CVector& out) {
     const uint8_t* mat = *(const uint8_t* const*)(e + PLACEABLE_MAT);
     const float* p = mat ? (const float*)(mat + MAT_POS) : (const float*)(e + PLACEABLE_POS);
     out.x = p[0]; out.y = p[1]; out.z = p[2];
+}
+
+// ---------- avisos en pantalla ----------
+static uint16_t gToastText[96];
+static uint16_t gToastStyle = 5;
+static uint32_t gToastUntil = 0;
+static bool gToastActive = false;
+static uint32_t gLastNoWitnessToast = 0;
+
+// Texto sin acentos (la fuente del juego no los trae). style: 3 = centro, 5 = centro blanco
+static void Toast(const char* msg, int ms, uint16_t style) {
+    if (!cfg.screenMessages || !BigMessage_fn) return;
+    size_t n = strlen(msg);
+    if (n > 94) n = 94;
+    for (size_t i = 0; i < n; i++) gToastText[i] = (uint8_t)msg[i];
+    gToastText[n] = 0;
+    gToastStyle = style;
+    gToastUntil = GameNow() + (uint32_t)ms;
+    gToastActive = true;
+}
+
+static void ToastTick() {
+    if (!gToastActive) return;
+    if ((int32_t)(GameNow() - gToastUntil) >= 0) { gToastActive = false; return; }
+    BigMessage_fn(gToastText, gToastStyle);
+}
+
+// ---------- animacion de telefono del testigo ----------
+static bool GivePhoneTask(uint8_t* ped, int durationMs) {
+    if (!TaskNew_fn || !PhoneCtor_fn || !AddTaskNonTemp_fn) return false;
+    uint8_t* intel = *(uint8_t**)(ped + PED_INTEL);
+    if (!intel || *(uint8_t**)(intel + 0) != ped) return false;  // comprobacion de seguridad
+    if (*(void**)(ped + PED_VEHICLE)) return false;               // no dentro de un vehiculo
+    void* task = TaskNew_fn(PHONE_TASK_SIZE);
+    if (!task) return false;
+    PhoneCtor_fn(task, durationMs);
+    AddTaskNonTemp_fn(intel, task, false);
+    return true;
 }
 
 // ---------- llamadas de testigos y crimenes pendientes ----------
@@ -312,12 +377,17 @@ static void RegisterCrime_hook(void* self, int type, const CVector& pos, uint64_
 
     if (copSees) {
         LogC("[crimen] tipo=%d zona=%s -> lo vio un POLICIA, aviso inmediato", type, zone);
+        Toast("UN POLICIA TE VIO", 2500, 3);
         RegisterCrime_orig(self, type, pos, ped, flag);
         return;
     }
     if (nFound == 0) {
         if (cfg.requireWitness) {
             LogC("[crimen] tipo=%d zona=%s -> sin testigos, no se reporta", type, zone);
+            if ((int32_t)(GameNow() - gLastNoWitnessToast) > 8000) {
+                gLastNoWitnessToast = GameNow();
+                Toast("NADIE TE VIO", 2000, 5);
+            }
         } else {
             RegisterCrime_orig(self, type, pos, ped, flag);
         }
@@ -329,6 +399,7 @@ static void RegisterCrime_hook(void* self, int type, const CVector& pos, uint64_
     pd.self = self; pd.type = type; pd.pos = pos; pd.ped = ped; pd.flag = flag;
     pd.created = GameNow(); pd.nCalls = 0;
     uint32_t now = GameNow();
+    bool newCall = false;
     for (int k = 0; k < nFound; k++) {
         Call* c = nullptr;
         for (auto& e : gCalls)
@@ -339,9 +410,13 @@ static void RegisterCrime_hook(void* self, int type, const CVector& pos, uint64_
             gCalls.push_back(nc);
             c = &gCalls.back();
             LogC("[testigo] peaton #%d a %.1f m empieza a llamar (en %d ms)", found[k], foundDist[k], cfg.callDelayMs);
+            bool ph = cfg.phoneAnim && GivePhoneTask(storage + (size_t)found[k] * gElemSize, cfg.callDelayMs);
+            LogC("[testigo] animacion de telefono: %s", ph ? "si" : "no");
+            newCall = true;
         }
         pd.calls[pd.nCalls++] = c->id;
     }
+    if (newCall) Toast("UN TESTIGO LLAMA A LA POLICIA", 3000, 5);
     LogC("[crimen] tipo=%d zona=%s -> %d testigo(s)", type, zone, nFound);
     gPending.push_back(pd);
 }
@@ -351,6 +426,7 @@ static UpdateEachFrame_t UpdateEachFrame_orig = nullptr;
 
 static void UpdateEachFrame_hook(void* self) {
     UpdateEachFrame_orig(self);
+    ToastTick();
     if (gPending.empty()) { if (!gCalls.empty()) gCalls.clear(); return; }
 
     uint8_t *storage = nullptr, *flags = nullptr; int size = 0;
@@ -379,10 +455,12 @@ static void UpdateEachFrame_hook(void* self) {
         if (deliver) {
             gPending.erase(gPending.begin() + i);
             LogC("[crimen] tipo=%d -> la llamada llego a la policia", p.type);
+            Toast("LLAMADA COMPLETADA - LA POLICIA TE BUSCA", 3500, 3);
             RegisterCrime_orig(p.self, p.type, p.pos, p.ped, p.flag);
         } else if (alive == 0) {
             gPending.erase(gPending.begin() + i);
             LogC("[crimen] tipo=%d -> todos los testigos eliminados, no se reporta", p.type);
+            Toast("TESTIGO ELIMINADO - NO HAY DENUNCIA", 3000, 5);
         } else {
             ++i;
         }
@@ -409,11 +487,12 @@ ON_MOD_PRELOAD() {
     gCfgDir = aml->GetConfigPath();
     std::string logPath = gCfgDir + "/SAAI64.log";
     gLog = fopen(logPath.c_str(), "w");
-    Log("SAAI64 v0.2 (testigos con llamada)");
+    Log("SAAI64 v0.3 (testigos con telefono y avisos en pantalla)");
 
     LoadConfig();
-    Log("config: Enabled=%d RequireWitness=%d CallDelayMs=%d WitnessRadius=%.1f CopRadius=%.1f SightArc=%.2f LineOfSight=%d",
-        cfg.enabled, cfg.requireWitness, cfg.callDelayMs, cfg.witnessRadius, cfg.copRadius, cfg.sightArc, cfg.lineOfSight);
+    Log("config: Enabled=%d RequireWitness=%d CallDelayMs=%d WitnessRadius=%.1f CopRadius=%.1f SightArc=%.2f LineOfSight=%d PhoneAnim=%d ScreenMessages=%d",
+        cfg.enabled, cfg.requireWitness, cfg.callDelayMs, cfg.witnessRadius, cfg.copRadius, cfg.sightArc, cfg.lineOfSight,
+        cfg.phoneAnim, cfg.screenMessages);
 
     gBase = aml->GetLib("libGTASA.so");
     gHandle = aml->GetLibHandle("libGTASA.so");
@@ -431,6 +510,15 @@ ON_MOD_PRELOAD() {
         "_ZN4CPed12CanSeeEntityEP7CEntityf", OFF_CANSEEENTITY);
     LineOfSight_fn = (LineOfSight_t)FindFn("CWorld::GetIsLineOfSightClear",
         "_ZN6CWorld21GetIsLineOfSightClearERK7CVectorS2_bbbbbbb", OFF_LINEOFSIGHT);
+
+    BigMessage_fn = (BigMessage_t)FindFn("CHud::SetBigMessage",
+        "_ZN4CHud13SetBigMessageEPtt", OFF_BIGMESSAGE);
+    TaskNew_fn = (TaskNew_t)FindFn("CTask::operator new",
+        "_ZN5CTasknwEm", OFF_TASK_NEW);
+    PhoneCtor_fn = (PhoneCtor_t)FindFn("CTaskComplexUseMobilePhone::ctor",
+        "_ZN28CTaskComplexUseMobilePhoneC2Ei", OFF_PHONE_CTOR);
+    AddTaskNonTemp_fn = (AddTask_t)FindFn("CPedIntelligence::AddTaskEventResponseNonTemp",
+        "_ZN16CPedIntelligence26AddTaskEventResponseNonTempEP5CTaskb", OFF_ADDTASK_NONTEMP);
 
     void* rc = FindFn("CWanted::RegisterCrime",
         "_ZN7CWanted13RegisterCrimeE10eCrimeTypeRK7CVectoryb", OFF_REGISTERCRIME);
