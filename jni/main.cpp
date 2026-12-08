@@ -11,9 +11,10 @@
 #include <string>
 #include <android/log.h>
 
-MYMOD(net.saai.saai64, SAAI64, 0.4, SAAI)
+MYMOD(net.saai.saai64, SAAI64, 0.5, SAAI)
 
 struct CVector { float x, y, z; };
+struct CVector2D { float x, y; };
 struct CRectF { float left, top, right, bottom; };
 struct CRGBA { uint8_t r, g, b, a; };
 
@@ -28,7 +29,10 @@ static const uintptr_t OFF_LINEOFSIGHT      = 0x5075a4;  // CWorld::GetIsLineOfS
 static const uintptr_t OFF_TIMER_MS         = 0xbdc558;  // CTimer::m_snTimeInMilliseconds
 static const uintptr_t OFF_TASK_NEW         = 0x5d7414;  // CTask::operator new
 static const uintptr_t OFF_PHONE_CTOR       = 0x5f83e8;  // CTaskComplexUseMobilePhone ctor
-static const uintptr_t OFF_ADDTASK_NONTEMP  = 0x5bca60;  // CPedIntelligence::AddTaskEventResponseNonTemp
+static const uintptr_t OFF_ADDTASK_TEMP     = 0x5bca50;  // CPedIntelligence::AddTaskEventResponseTemp
+static const uintptr_t OFF_FLEE_CTOR        = 0x62686c;  // CTaskComplexSmartFleeEntity ctor
+static const uintptr_t OFF_RADAR_W2R        = 0x524ad0;  // CRadar::TransformRealWorldPointToRadarSpace
+static const uintptr_t OFF_RADAR_R2S        = 0x524a30;  // CRadar::TransformRadarPointToScreenSpace
 static const uintptr_t OFF_HUD_DRAW         = 0x51f6f0;  // CHud::Draw
 static const uintptr_t OFF_DRAWRECT         = 0x6ee91c;  // CSprite2d::DrawRect
 static const uintptr_t OFF_RSGLOBAL         = 0xc9b320;  // RsGlobal
@@ -55,6 +59,9 @@ static const int PLACEABLE_MAT   = 24;
 static const int MAT_POS         = 48;
 static const int PEDTYPE_COP     = 6;
 static const int PHONE_TASK_SIZE = 48;    // sizeof(CTaskComplexUseMobilePhone)
+static const int FLEE_TASK_SIZE  = 80;    // sizeof(CTaskComplexSmartFleeEntity)
+static const int VEH_CREATEDBY   = 1552;  // CVehicle::VehicleCreatedBy
+static const int CRIME_STEAL_CAR = 6;
 static const int PHONE_MODEL     = 330;
 static const int MODELINFO_RWOBJECT = 64;
 static const int RSGLOBAL_WIDTH  = 8;
@@ -71,6 +78,17 @@ static struct {
     int requireWitness = 1;
     int callDelayMs = 4000;
     int maxCallers = 2;
+    int vehicleWitnesses = 0;
+    int witnessFlee = 1;
+    float fleeSafeDist = 60.0f;
+    float callSafeDist = 22.0f;
+    int maxFleeMs = 12000;
+    int talkMs = 3000;
+    int reportCarTheft = 1;
+    int searchZone = 1;
+    float searchRadius = 180.0f;
+    int searchAlpha = 90;
+    float radarFit = 1.0f;
     float witnessRadius = 25.0f;
     float copRadius = 40.0f;
     float sightArc = 2.4f;
@@ -125,13 +143,13 @@ static char* Trim(char* s) {
 
 static const char* DEFAULT_INI =
     "[General]\n"
-    "Version=4\n"
+    "Version=5\n"
     "Enabled=1\n"
     "\n"
     "[Witness]\n"
     "; 1 = sin testigos no hay denuncia | 0 = comportamiento original del juego\n"
     "RequireWitness=1\n"
-    "; milisegundos que tarda el testigo en llamar a la policia\n"
+    "; tiempo minimo (ms) desde que te ven hasta que la policia se entera\n"
     "CallDelayMs=4000\n"
     "; maximo de peatones que llaman a la vez (1 a 8)\n"
     "MaxCallers=2\n"
@@ -143,11 +161,25 @@ static const char* DEFAULT_INI =
     "SightArc=2.4\n"
     "; 1 = las paredes bloquean la vista\n"
     "LineOfSight=1\n"
+    "; 1 = los que van dentro de un vehiculo tambien pueden ser testigos\n"
+    "VehicleWitnesses=0\n"
+    "; 1 = los testigos huyen de ti\n"
+    "WitnessFlee=1\n"
+    "; distancia (metros) a la que el que llama deja de huir y se detiene a hablar\n"
+    "CallSafeDist=22\n"
+    "; tiempo maximo (ms) huyendo antes de detenerse a hablar\n"
+    "MaxFleeMs=12000\n"
+    "; duracion (ms) de la llamada ya detenido\n"
+    "TalkMs=3000\n"
     "LogZones=1\n"
     "\n"
     "[Visual]\n"
     "; 1 = el testigo hace la animacion de hablar por telefono\n"
     "PhoneAnim=1\n"
+    "\n"
+    "[Crimes]\n"
+    "; 1 = los testigos pueden reportar el robo de vehiculos\n"
+    "ReportCarTheft=1\n"
     "\n"
     "[Icons]\n"
     "; 1 = iconos de lo que sabe la policia, debajo de las estrellas\n"
@@ -159,7 +191,17 @@ static const char* DEFAULT_INI =
     "; borde superior de la fila de iconos (fraccion de la altura)\n"
     "Top=0.308\n"
     "; separacion entre iconos (fraccion de la altura)\n"
-    "Gap=0.008\n";
+    "Gap=0.008\n"
+    "\n"
+    "[SearchZone]\n"
+    "; 1 = zona de busqueda en rojo en el radar\n"
+    "Enabled=1\n"
+    "; radio de la zona (metros)\n"
+    "Radius=180\n"
+    "; opacidad de la zona (0 a 255)\n"
+    "Alpha=90\n"
+    "; ajuste del tamano del radar si la zona se sale del circulo (1.0 = normal)\n"
+    "RadarFit=1.0\n";
 
 static void LoadConfig() {
     std::string path = gCfgDir + "/SAAI64.ini";
@@ -176,14 +218,21 @@ static void LoadConfig() {
             *eq = 0;
             char* key = Trim(t);
             char* val = Trim(eq + 1);
-            bool icons = !strcasecmp(section, "[Icons]");
-            if (!strcasecmp(key, "Version")) current = (atoi(val) >= 4);
-            else if (icons && !strcasecmp(key, "Enabled")) cfg.icons = atoi(val);
-            else if (icons && !strcasecmp(key, "Size")) cfg.iconSize = (float)atof(val);
-            else if (icons && !strcasecmp(key, "Right")) cfg.iconRight = (float)atof(val);
-            else if (icons && !strcasecmp(key, "Top")) cfg.iconTop = (float)atof(val);
-            else if (icons && !strcasecmp(key, "Gap")) cfg.iconGap = (float)atof(val);
-            else if (!strcasecmp(key, "Enabled")) cfg.enabled = atoi(val);
+            bool secIcons = !strcasecmp(section, "[Icons]");
+            bool secZone = !strcasecmp(section, "[SearchZone]");
+            if (!strcasecmp(key, "Version")) current = (atoi(val) >= 5);
+            else if (!strcasecmp(key, "Enabled")) {
+                if (secIcons) cfg.icons = atoi(val);
+                else if (secZone) cfg.searchZone = atoi(val);
+                else cfg.enabled = atoi(val);
+            }
+            else if (secIcons && !strcasecmp(key, "Size")) cfg.iconSize = (float)atof(val);
+            else if (secIcons && !strcasecmp(key, "Right")) cfg.iconRight = (float)atof(val);
+            else if (secIcons && !strcasecmp(key, "Top")) cfg.iconTop = (float)atof(val);
+            else if (secIcons && !strcasecmp(key, "Gap")) cfg.iconGap = (float)atof(val);
+            else if (secZone && !strcasecmp(key, "Radius")) cfg.searchRadius = (float)atof(val);
+            else if (secZone && !strcasecmp(key, "Alpha")) cfg.searchAlpha = atoi(val);
+            else if (secZone && !strcasecmp(key, "RadarFit")) cfg.radarFit = (float)atof(val);
             else if (!strcasecmp(key, "RequireWitness")) cfg.requireWitness = atoi(val);
             else if (!strcasecmp(key, "CallDelayMs")) cfg.callDelayMs = atoi(val);
             else if (!strcasecmp(key, "MaxCallers")) cfg.maxCallers = atoi(val);
@@ -191,8 +240,14 @@ static void LoadConfig() {
             else if (!strcasecmp(key, "CopRadius")) cfg.copRadius = (float)atof(val);
             else if (!strcasecmp(key, "SightArc")) cfg.sightArc = (float)atof(val);
             else if (!strcasecmp(key, "LineOfSight")) cfg.lineOfSight = atoi(val);
+            else if (!strcasecmp(key, "VehicleWitnesses")) cfg.vehicleWitnesses = atoi(val);
+            else if (!strcasecmp(key, "WitnessFlee")) cfg.witnessFlee = atoi(val);
+            else if (!strcasecmp(key, "CallSafeDist")) cfg.callSafeDist = (float)atof(val);
+            else if (!strcasecmp(key, "MaxFleeMs")) cfg.maxFleeMs = atoi(val);
+            else if (!strcasecmp(key, "TalkMs")) cfg.talkMs = atoi(val);
             else if (!strcasecmp(key, "LogZones")) cfg.logZones = atoi(val);
             else if (!strcasecmp(key, "PhoneAnim")) cfg.phoneAnim = atoi(val);
+            else if (!strcasecmp(key, "ReportCarTheft")) cfg.reportCarTheft = atoi(val);
         }
         fclose(f);
     }
@@ -201,12 +256,17 @@ static void LoadConfig() {
         cfg.requireWitness = 1; cfg.callDelayMs = 4000; cfg.maxCallers = 2;
         cfg.witnessRadius = 25.0f; cfg.copRadius = 40.0f; cfg.sightArc = 2.4f;
         cfg.lineOfSight = 1; cfg.logZones = 1; cfg.phoneAnim = 1; cfg.icons = 1;
+        cfg.vehicleWitnesses = 0; cfg.witnessFlee = 1; cfg.callSafeDist = 22.0f;
+        cfg.maxFleeMs = 12000; cfg.talkMs = 3000; cfg.reportCarTheft = 1;
         cfg.iconSize = 0.040f; cfg.iconRight = 0.957f; cfg.iconTop = 0.308f; cfg.iconGap = 0.008f;
+        cfg.searchZone = 1; cfg.searchRadius = 180.0f; cfg.searchAlpha = 90; cfg.radarFit = 1.0f;
         FILE* w = fopen(path.c_str(), "w");
         if (w) { fputs(DEFAULT_INI, w); fclose(w); }
     }
     if (cfg.maxCallers < 1) cfg.maxCallers = 1;
     if (cfg.maxCallers > 8) cfg.maxCallers = 8;
+    if (cfg.searchAlpha < 0) cfg.searchAlpha = 0;
+    if (cfg.searchAlpha > 255) cfg.searchAlpha = 255;
 }
 
 // Busca la funcion por nombre exportado; si no esta, usa la direccion fija de este APK
@@ -230,6 +290,8 @@ typedef bool (*LineOfSight_t)(const CVector&, const CVector&, bool, bool, bool, 
 typedef void* (*TaskNew_t)(size_t);
 typedef void (*PhoneCtor_t)(void*, int);
 typedef void (*AddTask_t)(void*, void*, bool);
+typedef void (*FleeCtor_t)(void*, void*, bool, float, int, int, float);
+typedef void (*RadarXform_t)(CVector2D&, const CVector2D&);
 typedef void (*DrawRect_t)(const CRectF&, const CRGBA&);
 typedef void (*RequestModel_t)(int, int);
 typedef void (*LoadAllModels_t)(bool);
@@ -240,7 +302,10 @@ static CanSeeEntity_t CanSeeEntity_fn = nullptr;
 static LineOfSight_t LineOfSight_fn = nullptr;
 static TaskNew_t TaskNew_fn = nullptr;
 static PhoneCtor_t PhoneCtor_fn = nullptr;
-static AddTask_t AddTaskNonTemp_fn = nullptr;
+static AddTask_t AddTaskTemp_fn = nullptr;
+static FleeCtor_t FleeCtor_fn = nullptr;
+static RadarXform_t RadarW2R_fn = nullptr;
+static RadarXform_t RadarR2S_fn = nullptr;
 static DrawRect_t DrawRect_fn = nullptr;
 static RequestModel_t RequestModel_fn = nullptr;
 static LoadAllModels_t LoadAllModels_fn = nullptr;
@@ -320,6 +385,7 @@ static bool PedInVehicle(const uint8_t* ped) {
 
 // ---------- lo que sabe la policia sobre ti ----------
 struct Snap {
+    float x, y;
     bool weapon;
     bool inVeh;
     void* veh;
@@ -335,6 +401,11 @@ struct Knowledge {
     bool appearance = false; uint32_t appKey = 0;
 };
 static Knowledge gKnow;
+static uint32_t gLastLearn = 0;
+static void* gWantedPtr = nullptr;
+
+struct SearchZoneState { bool active = false; float x = 0.0f, y = 0.0f; };
+static SearchZoneState gZone;
 
 static uint32_t Fnv(uint32_t h, uint32_t v) { h ^= v; h *= 16777619u; return h; }
 
@@ -369,6 +440,8 @@ static bool PlayerHasWeapon(const uint8_t* ped) {
 
 static Snap TakeSnapshot(const uint8_t* player) {
     Snap s;
+    CVector pp; GetPos(player, pp);
+    s.x = pp.x; s.y = pp.y;
     s.weapon = PlayerHasWeapon(player);
     s.inVeh = PedInVehicle(player);
     s.veh = s.inVeh ? *(void* const*)(player + PED_VEHICLE) : nullptr;
@@ -378,6 +451,8 @@ static Snap TakeSnapshot(const uint8_t* player) {
 }
 
 static void Learn(const Snap& s) {
+    gLastLearn = GameNow();
+    gZone.active = true; gZone.x = s.x; gZone.y = s.y;
     if (s.weapon) gKnow.weapon = true;
     if (s.inVeh && s.veh) { gKnow.vehicle = true; gKnow.vehPtr = s.veh; }
     if (s.clothesOk) {
@@ -410,7 +485,7 @@ static bool EnsurePhoneModel() {
 
 // 0 = ok | 1 faltan funciones | 2 peaton no valido | 3 va en vehiculo | 4 sin memoria
 static int GivePhoneTask(uint8_t* ped, int durationMs) {
-    if (!TaskNew_fn || !PhoneCtor_fn || !AddTaskNonTemp_fn) return 1;
+    if (!TaskNew_fn || !PhoneCtor_fn || !AddTaskTemp_fn) return 1;
     uint8_t* intel = *(uint8_t**)(ped + PED_INTEL);
     if (!intel || *(uint8_t**)(intel + 0) != ped) return 2;
     if (PedInVehicle(ped)) return 3;
@@ -418,8 +493,38 @@ static int GivePhoneTask(uint8_t* ped, int durationMs) {
     void* task = TaskNew_fn(PHONE_TASK_SIZE);
     if (!task) return 4;
     PhoneCtor_fn(task, durationMs);
-    AddTaskNonTemp_fn(intel, task, false);
+    AddTaskTemp_fn(intel, task, false);
     return 0;
+}
+
+static int GiveFleeTask(uint8_t* ped, void* player) {
+    if (!TaskNew_fn || !FleeCtor_fn || !AddTaskTemp_fn) return 1;
+    uint8_t* intel = *(uint8_t**)(ped + PED_INTEL);
+    if (!intel || *(uint8_t**)(intel + 0) != ped) return 2;
+    if (PedInVehicle(ped)) return 3;
+    void* task = TaskNew_fn(FLEE_TASK_SIZE);
+    if (!task) return 4;
+    FleeCtor_fn(task, player, true, cfg.fleeSafeDist, 0, 1000, 1.0f);
+    AddTaskTemp_fn(intel, task, false);
+    return 0;
+}
+
+// peatones a los que ya se les mando huir (para no repetirlo en cada disparo)
+struct FleeRec { int idx; uint8_t flag; uint32_t until; };
+static std::vector<FleeRec> gFlee;
+
+static bool FleeCooling(int idx, uint8_t flag, uint32_t now) {
+    for (auto& f : gFlee)
+        if (f.idx == idx && f.flag == flag && (int32_t)(now - f.until) < 0) return true;
+    return false;
+}
+
+static void FleeMark(int idx, uint8_t flag, uint32_t now) {
+    for (size_t i = 0; i < gFlee.size();) {
+        if ((int32_t)(now - gFlee[i].until) >= 0) gFlee.erase(gFlee.begin() + i); else ++i;
+    }
+    if (gFlee.size() > 64) gFlee.erase(gFlee.begin());
+    gFlee.push_back({ idx, flag, now + 8000 });
 }
 
 // ---------- llamadas de testigos y crimenes pendientes ----------
@@ -428,9 +533,13 @@ struct Call {
     int idx;
     uint8_t flag;
     uint32_t due;
+    bool dueSet;
     bool dead;
     uint32_t phoneCheckAt;
     bool modelByUs;
+    bool phoneStarted;
+    int phase;          // 0 = huyendo mientras marca | 1 = detenido hablando
+    uint32_t start;
 };
 static std::vector<Call> gCalls;
 static uint32_t gNextCallId = 1;
@@ -459,7 +568,39 @@ static bool CallValid(const Call& c, uint8_t* storage, uint8_t* flags, int size)
 typedef void (*RegisterCrime_t)(void*, int, const CVector&, uint64_t, bool);
 static RegisterCrime_t RegisterCrime_orig = nullptr;
 
+static bool SlotSame(const Call& c, uint8_t* flags, int size) {
+    return c.idx >= 0 && c.idx < size && flags[c.idx] == c.flag;
+}
+
+// quita el telefono de la mano (tambien si el peaton murio) para que no quede con el celular puesto
+static void DropPhone(Call& c, uint8_t* storage, uint8_t* flags, int size, bool poolOk) {
+    if (!c.phoneStarted && !c.modelByUs) return;
+    c.phoneStarted = false;
+    c.modelByUs = false;
+    if (!poolOk || !RemoveWeaponModel_fn || !SlotSame(c, flags, size)) return;
+    uint8_t* ped = storage + (size_t)c.idx * gElemSize;
+    if (*(void**)(ped + PED_WEAPONCLUMP)) RemoveWeaponModel_fn(ped, PHONE_MODEL);
+}
+
+// el testigo deja de huir, se detiene y habla por telefono; al terminar la llamada la policia se entera
+static void StartTalk(Call& c, uint8_t* ped, uint32_t now) {
+    int code = cfg.phoneAnim ? GivePhoneTask(ped, cfg.talkMs) : -1;
+    c.phase = 1;
+    c.phoneStarted = (code == 0);
+    uint32_t minEnd = c.start + (uint32_t)cfg.callDelayMs;
+    if (cfg.phoneAnim) {
+        uint32_t talkEnd = now + (uint32_t)cfg.talkMs;
+        c.due = ((int32_t)(talkEnd - minEnd) >= 0) ? talkEnd : minEnd;
+    } else {
+        c.due = minEnd;
+    }
+    c.dueSet = true;
+    c.phoneCheckAt = (code == 0) ? now + 900 : 0;
+    LogC("[testigo] peaton #%d se detiene a hablar | telefono: %s", c.idx, code == 0 ? "si" : "no");
+}
+
 static void RegisterCrime_hook(void* self, int type, const CVector& pos, uint64_t ped, bool flag) {
+    if (self) gWantedPtr = self;
     if (!cfg.enabled) { RegisterCrime_orig(self, type, pos, ped, flag); return; }
 
     uint8_t *storage = nullptr, *flags = nullptr; int size = 0;
@@ -488,6 +629,7 @@ static void RegisterCrime_hook(void* self, int type, const CVector& pos, uint64_
         bool isCiv = (t == 4 || t == 5);
         if (!isCop && !isCiv) continue;
         if (!isCop && nFound >= 8) continue;
+        if (isCiv && !cfg.vehicleWitnesses && PedInVehicle(p)) continue;
 
         CVector wp; GetPos(p, wp);
         float dx = wp.x - pp.x, dy = wp.y - pp.y, dz = wp.z - pp.z;
@@ -514,7 +656,7 @@ static void RegisterCrime_hook(void* self, int type, const CVector& pos, uint64_
     }
     if (nFound == 0) {
         if (cfg.requireWitness) {
-            LogC("[crimen] tipo=%d zona=%s -> sin testigos, no se reporta", type, zone);
+            LogC("[crimen] tipo=%d zona=%s -> sin testigos a pie, no se reporta", type, zone);
         } else {
             RegisterCrime_orig(self, type, pos, ped, flag);
         }
@@ -553,27 +695,41 @@ static void RegisterCrime_hook(void* self, int type, const CVector& pos, uint64_
     for (auto& e : gCalls) if (!e.dead) active++;
     for (int k = 0; k < nFound && pd.nCalls < maxC && active < maxC; k++) {
         if (used[k]) continue;
+        uint8_t* wped = storage + (size_t)found[k] * gElemSize;
         Call nc;
         nc.id = gNextCallId++; nc.idx = found[k]; nc.flag = foundFlag[k];
-        nc.due = now + (uint32_t)cfg.callDelayMs; nc.dead = false;
-        nc.phoneCheckAt = 0; nc.modelByUs = false;
-        int code = -1;
-        if (cfg.phoneAnim) {
-            code = GivePhoneTask(storage + (size_t)found[k] * gElemSize, cfg.callDelayMs);
-            if (code == 0) nc.phoneCheckAt = now + 900;
-        }
+        nc.due = 0; nc.dueSet = false; nc.dead = false;
+        nc.phoneCheckAt = 0; nc.modelByUs = false; nc.phoneStarted = false;
+        nc.phase = 0; nc.start = now;
         gCalls.push_back(nc);
-        pd.calls[pd.nCalls++] = nc.id;
+        Call& ref = gCalls.back();
+        const char* mode;
+        if (cfg.phoneAnim && cfg.witnessFlee) {
+            // empieza huyendo mientras marca; se detiene a hablar cuando ya esta lejos
+            int code = GiveFleeTask(wped, player);
+            if (code != 0) { StartTalk(ref, wped, now); mode = "no pudo huir, habla ahi mismo"; }
+            else { FleeMark(found[k], foundFlag[k], now); mode = "huye mientras marca"; }
+        } else {
+            StartTalk(ref, wped, now);
+            mode = "habla ahi mismo";
+        }
+        pd.calls[pd.nCalls++] = ref.id;
+        used[k] = true;
         active++;
-        LogC("[testigo] peaton #%d a %.1f m empieza a llamar (en %d ms) | telefono: %s",
-             found[k], foundDist[k], cfg.callDelayMs,
-             code == 0 ? "si" : (code < 0 ? "desactivado" : (code == 3 ? "no (va en vehiculo)" : "no (otro motivo)")));
-        if (code > 0) LogC("[testigo] codigo telefono=%d", code);
+        LogC("[testigo] peaton #%d a %.1f m empieza a llamar: %s", found[k], foundDist[k], mode);
     }
     // 3) si ya hay el maximo de llamadas y ninguna es de estos testigos, el crimen se suma a las llamadas en curso
     if (pd.nCalls == 0) {
         for (auto& e : gCalls) {
             if (!e.dead && pd.nCalls < 8) pd.calls[pd.nCalls++] = e.id;
+        }
+    }
+    // 4) el resto de testigos huye (sin llamar)
+    if (cfg.witnessFlee) {
+        for (int k = 0; k < nFound; k++) {
+            if (used[k] || FleeCooling(found[k], foundFlag[k], now)) continue;
+            GiveFleeTask(storage + (size_t)found[k] * gElemSize, player);
+            FleeMark(found[k], foundFlag[k], now);
         }
     }
     if (pd.nCalls == 0) {
@@ -584,6 +740,51 @@ static void RegisterCrime_hook(void* self, int type, const CVector& pos, uint64_
     gPending.push_back(pd);
 }
 
+// ---------- robo de vehiculos ----------
+static void* gPrevVeh = nullptr;
+static bool gTheftInit = false;
+static std::vector<void*> gOwnedVeh;
+
+static bool IsOwnedVeh(void* v) {
+    for (void* o : gOwnedVeh) if (o == v) return true;
+    return false;
+}
+static void AddOwnedVeh(void* v) {
+    if (IsOwnedVeh(v)) return;
+    if (gOwnedVeh.size() >= 64) gOwnedVeh.erase(gOwnedVeh.begin());
+    gOwnedVeh.push_back(v);
+}
+
+// Cuando el jugador se sube por primera vez a un vehiculo ajeno (de la calle o estacionado), se registra
+// como robo y pasa por el mismo sistema de testigos
+static void PollVehicleTheft() {
+    if (!cfg.enabled || !cfg.reportCarTheft || !FindPlayerPed_fn) return;
+    uint8_t* player = (uint8_t*)FindPlayerPed_fn(0);
+    if (!player) { gTheftInit = false; return; }
+    void* veh = PedInVehicle(player) ? *(void**)(player + PED_VEHICLE) : nullptr;
+    if (!gTheftInit) {
+        gTheftInit = true; gPrevVeh = veh;
+        if (veh) AddOwnedVeh(veh);
+        return;
+    }
+    if (veh && veh != gPrevVeh) {
+        uint8_t cb = *((uint8_t*)veh + VEH_CREATEDBY);
+        bool theft = (cb == 1 || cb == 3) && !IsOwnedVeh(veh);
+        AddOwnedVeh(veh);
+        if (theft) {
+            const uint8_t* pdata = *(const uint8_t* const*)(player + PED_PLAYERDATA);
+            void* w = pdata ? *(void* const*)(pdata + PLAYERDATA_WANTED) : nullptr;
+            if (!w) w = gWantedPtr;
+            if (w) {
+                CVector pos; GetPos(player, pos);
+                LogC("[robo] el jugador se subio a un vehiculo ajeno (origen=%d)", (int)cb);
+                RegisterCrime_hook(w, CRIME_STEAL_CAR, pos, 0, false);
+            }
+        }
+    }
+    gPrevVeh = veh;
+}
+
 static void PruneCalls(uint8_t* storage, uint8_t* flags, int size, bool poolOk) {
     for (size_t c = 0; c < gCalls.size();) {
         bool usedBy = false;
@@ -591,9 +792,7 @@ static void PruneCalls(uint8_t* storage, uint8_t* flags, int size, bool poolOk) 
             for (int k = 0; k < p.nCalls; k++)
                 if (p.calls[k] == gCalls[c].id) usedBy = true;
         if (!usedBy) {
-            if (gCalls[c].modelByUs && poolOk && CallValid(gCalls[c], storage, flags, size) && RemoveWeaponModel_fn) {
-                RemoveWeaponModel_fn(storage + (size_t)gCalls[c].idx * gElemSize, PHONE_MODEL);
-            }
+            DropPhone(gCalls[c], storage, flags, size, poolOk);
             gCalls.erase(gCalls.begin() + c);
         } else {
             ++c;
@@ -606,22 +805,45 @@ static UpdateEachFrame_t UpdateEachFrame_orig = nullptr;
 
 static void UpdateEachFrame_hook(void* self) {
     UpdateEachFrame_orig(self);
+    PollVehicleTheft();
     if (gPending.empty() && gCalls.empty()) return;
 
     uint8_t *storage = nullptr, *flags = nullptr; int size = 0;
     bool poolOk = gElemSize && GetPedPool(&storage, &flags, &size);
     uint32_t now = GameNow();
+    uint8_t* player = FindPlayerPed_fn ? (uint8_t*)FindPlayerPed_fn(0) : nullptr;
+    CVector pp = { 0.0f, 0.0f, 0.0f };
+    if (player) GetPos(player, pp);
 
-    // si la tarea de telefono no puso el telefono en la mano, se lo ponemos
     for (auto& c : gCalls) {
-        if (c.dead || !c.phoneCheckAt || (int32_t)(now - c.phoneCheckAt) < 0) continue;
-        c.phoneCheckAt = 0;
-        if (!poolOk || !CallValid(c, storage, flags, size)) continue;
+        if (c.dead) continue;
+        if (!poolOk || !CallValid(c, storage, flags, size)) {
+            c.dead = true;
+            DropPhone(c, storage, flags, size, poolOk);
+            LogC("[testigo] peaton #%d ya no puede llamar (muerto o desaparecido)", c.idx);
+            continue;
+        }
         uint8_t* ped = storage + (size_t)c.idx * gElemSize;
-        if (!*(void**)(ped + PED_WEAPONCLUMP) && PhoneModelLoaded() && AddWeaponModel_fn) {
-            AddWeaponModel_fn(ped, PHONE_MODEL);
-            c.modelByUs = true;
-            LogC("[testigo] peaton #%d: telefono puesto en la mano", c.idx);
+
+        // huye mientras marca; cuando esta lejos (o ya paso mucho tiempo) se detiene a hablar
+        if (c.phase == 0) {
+            bool go = ((int32_t)(now - c.start) >= cfg.maxFleeMs);
+            if (!go && player) {
+                CVector wp; GetPos(ped, wp);
+                float dx = wp.x - pp.x, dy = wp.y - pp.y;
+                go = (dx * dx + dy * dy >= cfg.callSafeDist * cfg.callSafeDist);
+            }
+            if (go) StartTalk(c, ped, now);
+        }
+
+        // si la tarea de telefono no puso el telefono en la mano, se lo ponemos
+        if (c.phoneCheckAt && (int32_t)(now - c.phoneCheckAt) >= 0) {
+            c.phoneCheckAt = 0;
+            if (!*(void**)(ped + PED_WEAPONCLUMP) && PhoneModelLoaded() && AddWeaponModel_fn) {
+                AddWeaponModel_fn(ped, PHONE_MODEL);
+                c.modelByUs = true;
+                LogC("[testigo] peaton #%d: telefono puesto en la mano", c.idx);
+            }
         }
     }
 
@@ -636,13 +858,8 @@ static void UpdateEachFrame_hook(void* self) {
         for (int k = 0; k < p.nCalls; k++) {
             Call* c = FindCallById(p.calls[k]);
             if (!c || c->dead) continue;
-            if (!poolOk || !CallValid(*c, storage, flags, size)) {
-                c->dead = true;
-                LogC("[testigo] peaton #%d ya no puede llamar (muerto o desaparecido)", c->idx);
-                continue;
-            }
             alive++;
-            if ((int32_t)(now - c->due) >= 0) deliver = true;
+            if (c->dueSet && (int32_t)(now - c->due) >= 0) deliver = true;
         }
         if (deliver) {
             gPending.erase(gPending.begin() + i);
@@ -749,35 +966,85 @@ static void DrawIcon(int kind, float cx, float cy, float R) {
 typedef void (*HudDraw_t)();
 static HudDraw_t HudDraw_orig = nullptr;
 static bool gIconsLogged = false;
+static bool gZoneLogged = false;
+static int gDiagLines = 0;
+static uint32_t gDiagLast = 0;
+static int gPrevLevel = 0;
 
-static void DrawPoliceIcons() {
-    if (!cfg.icons || !DrawRect_fn || !FindPlayerPed_fn || !gBase) return;
-    const uint8_t* player = (const uint8_t*)FindPlayerPed_fn(0);
-    if (!player) return;
-    const uint8_t* pd = *(const uint8_t* const*)(player + PED_PLAYERDATA);
-    if (!pd) return;
-    const uint8_t* w = *(const uint8_t* const*)(pd + PLAYERDATA_WANTED);
-    if (!w) return;
+static uint32_t ReadWantedLevel(const uint8_t* player) {
+    const uint8_t* pdata = *(const uint8_t* const*)(player + PED_PLAYERDATA);
+    const uint8_t* w = pdata ? *(const uint8_t* const*)(pdata + PLAYERDATA_WANTED) : nullptr;
+    if (!w) w = (const uint8_t*)gWantedPtr;
+    if (!w) return 0;
     uint32_t level = *(const uint32_t*)w;
-    if (level == 0 || level > 6) {
-        if (gKnow.weapon || gKnow.vehicle || gKnow.attire || gKnow.appearance) gKnow = Knowledge();
-        return;
+    return level > 6 ? 0 : level;
+}
+
+// zona de busqueda en rojo sobre el radar
+static void DrawSearchZone() {
+    if (!cfg.searchZone || !gZone.active || !RadarW2R_fn || !RadarR2S_fn || !DrawRect_fn) return;
+    CVector2D o = { 0.0f, 0.0f }, e = { 1.0f, 0.0f }, rc, re;
+    RadarR2S_fn(rc, o);
+    RadarR2S_fn(re, e);
+    float Rr = hypotf(re.x - rc.x, re.y - rc.y) * cfg.radarFit;
+    if (!(Rr > 20.0f && Rr < 900.0f)) return;
+
+    CVector2D w0 = { gZone.x, gZone.y }, w1 = { gZone.x + cfg.searchRadius, gZone.y };
+    CVector2D r0, r1, zc, ze;
+    RadarW2R_fn(r0, w0); RadarR2S_fn(zc, r0);
+    RadarW2R_fn(r1, w1); RadarR2S_fn(ze, r1);
+    float rz = hypotf(ze.x - zc.x, ze.y - zc.y);
+    if (!(rz > 2.0f)) return;
+    if (!gZoneLogged) {
+        gZoneLogged = true;
+        Log("zona de busqueda: radar centro=(%.0f,%.0f) radio=%.0f | zona centro=(%.0f,%.0f) radio=%.0f",
+            rc.x, rc.y, Rr, zc.x, zc.y, rz);
     }
+
+    float pulse = 0.85f + 0.15f * sinf((float)GameNow() * 0.004f);
+    CRGBA col = { 215, 30, 30, (uint8_t)((float)cfg.searchAlpha * pulse) };
+    float step = Rr / 56.0f;
+    if (step < 2.0f) step = 2.0f;
+    for (float y = rc.y - Rr; y < rc.y + Rr; y += step) {
+        float mid = y + step * 0.5f;
+        float dyB = mid - rc.y, dyA = mid - zc.y;
+        float hwB2 = Rr * Rr - dyB * dyB, hwA2 = rz * rz - dyA * dyA;
+        if (hwB2 <= 0.0f || hwA2 <= 0.0f) continue;
+        float hwB = sqrtf(hwB2), hwA = sqrtf(hwA2);
+        float x1 = fmaxf(rc.x - hwB, zc.x - hwA);
+        float x2 = fminf(rc.x + hwB, zc.x + hwA);
+        if (x2 > x1) FillRect(x1, y, x2, y + step + 0.5f, col);
+    }
+}
+
+static void DrawPoliceIcons(const uint8_t* player, float W, float H, uint32_t level) {
+    if (!cfg.icons || !DrawRect_fn) return;
 
     // que iconos se muestran ahora (se apagan si cambias de ropa, guardas el arma o bajas del vehiculo)
     int icons[4]; int n = 0;
     uint32_t curAttire = 0, curApp = 0;
     bool clothes = ClothesKeys(player, curAttire, curApp);
-    if (gKnow.appearance && clothes && curApp == gKnow.appKey) icons[n++] = ICON_APPEARANCE;
-    if (gKnow.attire && clothes && curAttire == gKnow.attireKey) icons[n++] = ICON_ATTIRE;
-    if (gKnow.vehicle && PedInVehicle(player) && *(void* const*)(player + PED_VEHICLE) == gKnow.vehPtr) icons[n++] = ICON_VEHICLE;
-    if (gKnow.weapon && PlayerHasWeapon(player)) icons[n++] = ICON_WEAPON;
-    if (n == 0) return;
+    bool okApp = gKnow.appearance && clothes && curApp == gKnow.appKey;
+    bool okAtt = gKnow.attire && clothes && curAttire == gKnow.attireKey;
+    bool inVeh = PedInVehicle(player);
+    bool okVeh = gKnow.vehicle && inVeh && *(void* const*)(player + PED_VEHICLE) == gKnow.vehPtr;
+    bool hasW = PlayerHasWeapon(player);
+    bool okWea = gKnow.weapon && hasW;
+    if (okApp) icons[n++] = ICON_APPEARANCE;
+    if (okAtt) icons[n++] = ICON_ATTIRE;
+    if (okVeh) icons[n++] = ICON_VEHICLE;
+    if (okWea) icons[n++] = ICON_WEAPON;
 
-    const int* rs = (const int*)(gBase + OFF_RSGLOBAL);
-    float W = (float)rs[RSGLOBAL_WIDTH / 4];
-    float H = (float)rs[RSGLOBAL_HEIGHT / 4];
-    if (W < 100.0f || H < 100.0f || W > 10000.0f || H > 10000.0f) return;
+    if (n == 0) {
+        uint32_t now = GameNow();
+        if (gDiagLines < 25 && (int32_t)(now - gDiagLast) > 4000) {
+            gDiagLast = now; gDiagLines++;
+            Log("iconos: ninguno visible (nivel=%u) | sabe arma=%d atuendo=%d apariencia=%d vehiculo=%d | ahora arma=%d ropa=%d/%d vehiculo=%d",
+                level, gKnow.weapon, gKnow.attire, gKnow.appearance, gKnow.vehicle,
+                hasW, okAtt, okApp, inVeh);
+        }
+        return;
+    }
 
     float R = cfg.iconSize * H * 0.5f;
     float gap = cfg.iconGap * H;
@@ -785,7 +1052,7 @@ static void DrawPoliceIcons() {
     float cy = cfg.iconTop * H + R;
     if (!gIconsLogged) {
         gIconsLogged = true;
-        Log("iconos: pantalla %.0fx%.0f radio=%.1f", W, H, R);
+        Log("iconos: pantalla %.0fx%.0f radio=%.1f (nivel=%u)", W, H, R, level);
     }
     for (int i = 0; i < n; i++) {
         float cx = right - R - (float)(n - 1 - i) * (2.0f * R + gap);
@@ -795,7 +1062,30 @@ static void DrawPoliceIcons() {
 
 static void HudDraw_hook() {
     HudDraw_orig();
-    DrawPoliceIcons();
+    if (!FindPlayerPed_fn || !gBase) return;
+    const uint8_t* player = (const uint8_t*)FindPlayerPed_fn(0);
+    if (!player) return;
+
+    uint32_t level = ReadWantedLevel(player);
+    uint32_t now = GameNow();
+    if (level == 0) {
+        // lo que sabe la policia se borra al perder las estrellas (o si nunca llegaron a subir)
+        bool any = gKnow.weapon || gKnow.vehicle || gKnow.attire || gKnow.appearance || gZone.active;
+        if (any && (gPrevLevel > 0 || (int32_t)(now - gLastLearn) > 8000)) {
+            gKnow = Knowledge();
+            gZone.active = false;
+        }
+    }
+    gPrevLevel = (int)level;
+    if (level == 0) return;
+
+    const int* rs = (const int*)(gBase + OFF_RSGLOBAL);
+    float W = (float)rs[RSGLOBAL_WIDTH / 4];
+    float H = (float)rs[RSGLOBAL_HEIGHT / 4];
+    if (W < 100.0f || H < 100.0f || W > 10000.0f || H > 10000.0f) return;
+
+    DrawSearchZone();
+    DrawPoliceIcons(player, W, H, level);
 }
 
 // ---------- carga ----------
@@ -809,14 +1099,17 @@ ON_MOD_PRELOAD() {
     gCfgDir = aml->GetConfigPath();
     std::string logPath = gCfgDir + "/SAAI64.log";
     gLog = fopen(logPath.c_str(), "w");
-    Log("SAAI64 v0.4 (iconos de la policia, telefono en la mano, maximo de llamadas)");
+    Log("SAAI64 v0.5 (huida al marcar, robo de vehiculos, zona de busqueda en el radar, iconos corregidos)");
 
     LoadConfig();
-    Log("config: Enabled=%d RequireWitness=%d CallDelayMs=%d MaxCallers=%d WitnessRadius=%.1f CopRadius=%.1f SightArc=%.2f LineOfSight=%d PhoneAnim=%d",
+    Log("config: Enabled=%d RequireWitness=%d CallDelayMs=%d MaxCallers=%d WitnessRadius=%.1f CopRadius=%.1f SightArc=%.2f LineOfSight=%d",
         cfg.enabled, cfg.requireWitness, cfg.callDelayMs, cfg.maxCallers, cfg.witnessRadius, cfg.copRadius,
-        cfg.sightArc, cfg.lineOfSight, cfg.phoneAnim);
-    Log("iconos: Enabled=%d Size=%.3f Right=%.3f Top=%.3f Gap=%.3f",
-        cfg.icons, cfg.iconSize, cfg.iconRight, cfg.iconTop, cfg.iconGap);
+        cfg.sightArc, cfg.lineOfSight);
+    Log("config: VehicleWitnesses=%d WitnessFlee=%d CallSafeDist=%.1f MaxFleeMs=%d TalkMs=%d PhoneAnim=%d ReportCarTheft=%d",
+        cfg.vehicleWitnesses, cfg.witnessFlee, cfg.callSafeDist, cfg.maxFleeMs, cfg.talkMs, cfg.phoneAnim, cfg.reportCarTheft);
+    Log("config: iconos=%d Size=%.3f Right=%.3f Top=%.3f Gap=%.3f | zona=%d Radius=%.0f Alpha=%d RadarFit=%.2f",
+        cfg.icons, cfg.iconSize, cfg.iconRight, cfg.iconTop, cfg.iconGap,
+        cfg.searchZone, cfg.searchRadius, cfg.searchAlpha, cfg.radarFit);
 
     gBase = aml->GetLib("libGTASA.so");
     gHandle = aml->GetLibHandle("libGTASA.so");
@@ -837,11 +1130,17 @@ ON_MOD_PRELOAD() {
     TaskNew_fn = (TaskNew_t)FindFn("CTask::operator new",
         "_ZN5CTasknwEm", OFF_TASK_NEW);
     PhoneCtor_fn = (PhoneCtor_t)FindFn("CTaskComplexUseMobilePhone::ctor",
-        "_ZN28CTaskComplexUseMobilePhoneC2Ei", OFF_PHONE_CTOR);
-    AddTaskNonTemp_fn = (AddTask_t)FindFn("CPedIntelligence::AddTaskEventResponseNonTemp",
-        "_ZN16CPedIntelligence26AddTaskEventResponseNonTempEP5CTaskb", OFF_ADDTASK_NONTEMP);
+        "_ZN26CTaskComplexUseMobilePhoneC2Ei", OFF_PHONE_CTOR);
+    FleeCtor_fn = (FleeCtor_t)FindFn("CTaskComplexSmartFleeEntity::ctor",
+        "_ZN27CTaskComplexSmartFleeEntityC2EP7CEntitybfiif", OFF_FLEE_CTOR);
+    AddTaskTemp_fn = (AddTask_t)FindFn("CPedIntelligence::AddTaskEventResponseTemp",
+        "_ZN16CPedIntelligence24AddTaskEventResponseTempEP5CTaskb", OFF_ADDTASK_TEMP);
     DrawRect_fn = (DrawRect_t)FindFn("CSprite2d::DrawRect",
         "_ZN9CSprite28DrawRectERK5CRectRK5CRGBA", OFF_DRAWRECT);
+    RadarW2R_fn = (RadarXform_t)FindFn("CRadar::TransformRealWorldPointToRadarSpace",
+        "_ZN6CRadar35TransformRealWorldPointToRadarSpaceER9CVector2DRKS0_", OFF_RADAR_W2R);
+    RadarR2S_fn = (RadarXform_t)FindFn("CRadar::TransformRadarPointToScreenSpace",
+        "_ZN6CRadar32TransformRadarPointToScreenSpaceER9CVector2DRKS0_", OFF_RADAR_R2S);
     RequestModel_fn = (RequestModel_t)FindFn("CStreaming::RequestModel",
         "_ZN10CStreaming12RequestModelEii", OFF_REQUESTMODEL);
     LoadAllModels_fn = (LoadAllModels_t)FindFn("CStreaming::LoadAllRequestedModels",
