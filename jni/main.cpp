@@ -11,7 +11,7 @@
 #include <string>
 #include <android/log.h>
 
-MYMOD(net.saai.saai64, SAAI64, 0.5, SAAI)
+MYMOD(net.saai.saai64, SAAI64, 0.51, SAAI)
 
 struct CVector { float x, y, z; };
 struct CVector2D { float x, y; };
@@ -41,6 +41,11 @@ static const uintptr_t OFF_REQUESTMODEL     = 0x3949e0;  // CStreaming::RequestM
 static const uintptr_t OFF_LOADALLMODELS    = 0x396b28;  // CStreaming::LoadAllRequestedModels
 static const uintptr_t OFF_ADDWEAPONMODEL   = 0x59b174;  // CPed::AddWeaponModel
 static const uintptr_t OFF_REMOVEWEAPONMODEL = 0x59b2b4; // CPed::RemoveWeaponModel
+static const uintptr_t OFF_HUD_DRAWRADAR    = 0x51cff0;  // CHud::DrawRadar
+static const uintptr_t OFF_VB_EMPTY         = 0x6ed428;  // CSprite2d::IsVertexBufferEmpty
+static const uintptr_t OFF_VB_RENDER        = 0x6ed3bc;  // CSprite2d::RenderVertexBuffer
+static const uintptr_t OFF_DRAWRECT5        = 0x6eecc0;  // CSprite2d::DrawRect (4 colores)
+static const uintptr_t OFF_DRAWRECTXLU      = 0x6eee8c;  // CSprite2d::DrawRectXLU
 
 static const int PED_HEALTH      = 1708;  // float
 static const int PED_TYPE        = 1824;  // int
@@ -89,6 +94,8 @@ static struct {
     float searchRadius = 180.0f;
     int searchAlpha = 90;
     float radarFit = 1.0f;
+    int drawMode = 1;
+    int debugBox = 0;
     float witnessRadius = 25.0f;
     float copRadius = 40.0f;
     float sightArc = 2.4f;
@@ -143,7 +150,7 @@ static char* Trim(char* s) {
 
 static const char* DEFAULT_INI =
     "[General]\n"
-    "Version=5\n"
+    "Version=6\n"
     "Enabled=1\n"
     "\n"
     "[Witness]\n"
@@ -192,6 +199,10 @@ static const char* DEFAULT_INI =
     "Top=0.308\n"
     "; separacion entre iconos (fraccion de la altura)\n"
     "Gap=0.008\n"
+    "; modo de dibujo: 1 = normal | 2 = alternativo | 3 = alternativo con transparencia\n"
+    "DrawMode=1\n"
+    "; 1 = dibuja dos rectangulos de prueba arriba para comprobar que el juego deja dibujar\n"
+    "DebugBox=0\n"
     "\n"
     "[SearchZone]\n"
     "; 1 = zona de busqueda en rojo en el radar\n"
@@ -220,7 +231,7 @@ static void LoadConfig() {
             char* val = Trim(eq + 1);
             bool secIcons = !strcasecmp(section, "[Icons]");
             bool secZone = !strcasecmp(section, "[SearchZone]");
-            if (!strcasecmp(key, "Version")) current = (atoi(val) >= 5);
+            if (!strcasecmp(key, "Version")) current = (atoi(val) >= 6);
             else if (!strcasecmp(key, "Enabled")) {
                 if (secIcons) cfg.icons = atoi(val);
                 else if (secZone) cfg.searchZone = atoi(val);
@@ -230,6 +241,8 @@ static void LoadConfig() {
             else if (secIcons && !strcasecmp(key, "Right")) cfg.iconRight = (float)atof(val);
             else if (secIcons && !strcasecmp(key, "Top")) cfg.iconTop = (float)atof(val);
             else if (secIcons && !strcasecmp(key, "Gap")) cfg.iconGap = (float)atof(val);
+            else if (secIcons && !strcasecmp(key, "DrawMode")) cfg.drawMode = atoi(val);
+            else if (secIcons && !strcasecmp(key, "DebugBox")) cfg.debugBox = atoi(val);
             else if (secZone && !strcasecmp(key, "Radius")) cfg.searchRadius = (float)atof(val);
             else if (secZone && !strcasecmp(key, "Alpha")) cfg.searchAlpha = atoi(val);
             else if (secZone && !strcasecmp(key, "RadarFit")) cfg.radarFit = (float)atof(val);
@@ -260,6 +273,7 @@ static void LoadConfig() {
         cfg.maxFleeMs = 12000; cfg.talkMs = 3000; cfg.reportCarTheft = 1;
         cfg.iconSize = 0.040f; cfg.iconRight = 0.957f; cfg.iconTop = 0.308f; cfg.iconGap = 0.008f;
         cfg.searchZone = 1; cfg.searchRadius = 180.0f; cfg.searchAlpha = 90; cfg.radarFit = 1.0f;
+        cfg.drawMode = 1; cfg.debugBox = 0;
         FILE* w = fopen(path.c_str(), "w");
         if (w) { fputs(DEFAULT_INI, w); fclose(w); }
     }
@@ -293,6 +307,9 @@ typedef void (*AddTask_t)(void*, void*, bool);
 typedef void (*FleeCtor_t)(void*, void*, bool, float, int, int, float);
 typedef void (*RadarXform_t)(CVector2D&, const CVector2D&);
 typedef void (*DrawRect_t)(const CRectF&, const CRGBA&);
+typedef void (*DrawRect5_t)(const CRectF&, const CRGBA&, const CRGBA&, const CRGBA&, const CRGBA&);
+typedef bool (*VoidBool_t)();
+typedef void (*VoidVoid_t)();
 typedef void (*RequestModel_t)(int, int);
 typedef void (*LoadAllModels_t)(bool);
 typedef void (*WeaponModel_t)(void*, int);
@@ -307,6 +324,10 @@ static FleeCtor_t FleeCtor_fn = nullptr;
 static RadarXform_t RadarW2R_fn = nullptr;
 static RadarXform_t RadarR2S_fn = nullptr;
 static DrawRect_t DrawRect_fn = nullptr;
+static DrawRect5_t DrawRect5_fn = nullptr;
+static DrawRect5_t DrawRectXLU_fn = nullptr;
+static VoidBool_t VBEmpty_fn = nullptr;
+static VoidVoid_t VBRender_fn = nullptr;
 static RequestModel_t RequestModel_fn = nullptr;
 static LoadAllModels_t LoadAllModels_fn = nullptr;
 static WeaponModel_t AddWeaponModel_fn = nullptr;
@@ -599,8 +620,12 @@ static void StartTalk(Call& c, uint8_t* ped, uint32_t now) {
     LogC("[testigo] peaton #%d se detiene a hablar | telefono: %s", c.idx, code == 0 ? "si" : "no");
 }
 
+static uint32_t gLastCarCrime = 0;
+static bool gSynthetic = false;
+
 static void RegisterCrime_hook(void* self, int type, const CVector& pos, uint64_t ped, bool flag) {
     if (self) gWantedPtr = self;
+    if (type == CRIME_STEAL_CAR && !gSynthetic) gLastCarCrime = GameNow();
     if (!cfg.enabled) { RegisterCrime_orig(self, type, pos, ped, flag); return; }
 
     uint8_t *storage = nullptr, *flags = nullptr; int size = 0;
@@ -771,6 +796,8 @@ static void PollVehicleTheft() {
         uint8_t cb = *((uint8_t*)veh + VEH_CREATEDBY);
         bool theft = (cb == 1 || cb == 3) && !IsOwnedVeh(veh);
         AddOwnedVeh(veh);
+        // si el propio juego ya registro el robo hace un momento, no se duplica
+        if (theft && (int32_t)(GameNow() - gLastCarCrime) < 3000) theft = false;
         if (theft) {
             const uint8_t* pdata = *(const uint8_t* const*)(player + PED_PLAYERDATA);
             void* w = pdata ? *(void* const*)(pdata + PLAYERDATA_WANTED) : nullptr;
@@ -778,7 +805,9 @@ static void PollVehicleTheft() {
             if (w) {
                 CVector pos; GetPos(player, pos);
                 LogC("[robo] el jugador se subio a un vehiculo ajeno (origen=%d)", (int)cb);
+                gSynthetic = true;
                 RegisterCrime_hook(w, CRIME_STEAL_CAR, pos, 0, false);
+                gSynthetic = false;
             }
         }
     }
@@ -880,7 +909,14 @@ static void UpdateEachFrame_hook(void* self) {
 // ---------- iconos de lo que sabe la policia ----------
 static void FillRect(float x1, float y1, float x2, float y2, const CRGBA& c) {
     CRectF r = { x1, y1, x2, y2 };
-    DrawRect_fn(r, c);
+    if (cfg.drawMode == 2 && DrawRect5_fn) DrawRect5_fn(r, c, c, c, c);
+    else if (cfg.drawMode == 3 && DrawRectXLU_fn) DrawRectXLU_fn(r, c, c, c, c);
+    else if (DrawRect_fn) DrawRect_fn(r, c);
+}
+
+// vacia el buffer de rectangulos/sprites para que lo dibujado salga en pantalla
+static void FlushSprites() {
+    if (VBEmpty_fn && VBRender_fn && !VBEmpty_fn()) VBRender_fn();
 }
 
 static void FillCircle(float cx, float cy, float r, const CRGBA& c) {
@@ -1060,32 +1096,62 @@ static void DrawPoliceIcons(const uint8_t* player, float W, float H, uint32_t le
     }
 }
 
-static void HudDraw_hook() {
-    HudDraw_orig();
-    if (!FindPlayerPed_fn || !gBase) return;
-    const uint8_t* player = (const uint8_t*)FindPlayerPed_fn(0);
-    if (!player) return;
+// estado del cuadro actual (se calcula antes de que el juego dibuje el HUD)
+static uint32_t gHudLevel = 0;
+static float gHudW = 0.0f, gHudH = 0.0f;
+static const uint8_t* gHudPlayer = nullptr;
+static bool gRadarSeen = false;
 
-    uint32_t level = ReadWantedLevel(player);
-    uint32_t now = GameNow();
-    if (level == 0) {
-        // lo que sabe la policia se borra al perder las estrellas (o si nunca llegaron a subir)
-        bool any = gKnow.weapon || gKnow.vehicle || gKnow.attire || gKnow.appearance || gZone.active;
-        if (any && (gPrevLevel > 0 || (int32_t)(now - gLastLearn) > 8000)) {
-            gKnow = Knowledge();
-            gZone.active = false;
+typedef void (*HudRadar_t)();
+static HudRadar_t HudRadar_orig = nullptr;
+
+static void DrawDebugBox(int which) {
+    const CRGBA mag = { 255, 0, 255, 255 };
+    const CRGBA cyan = { 0, 255, 255, 255 };
+    if (which == 0) FillRect(gHudW * 0.45f, gHudH * 0.02f, gHudW * 0.52f, gHudH * 0.08f, mag);   // dentro del radar
+    else            FillRect(gHudW * 0.54f, gHudH * 0.02f, gHudW * 0.61f, gHudH * 0.08f, cyan);  // despues del HUD
+}
+
+static void HudDraw_hook() {
+    gHudLevel = 0; gHudPlayer = nullptr; gHudW = 0.0f; gHudH = 0.0f;
+    if (FindPlayerPed_fn && gBase) {
+        const uint8_t* player = (const uint8_t*)FindPlayerPed_fn(0);
+        if (player) {
+            uint32_t level = ReadWantedLevel(player);
+            uint32_t now = GameNow();
+            if (level == 0) {
+                // lo que sabe la policia se borra al perder las estrellas (o si nunca llegaron a subir)
+                bool any = gKnow.weapon || gKnow.vehicle || gKnow.attire || gKnow.appearance || gZone.active;
+                if (any && (gPrevLevel > 0 || (int32_t)(now - gLastLearn) > 8000)) {
+                    gKnow = Knowledge();
+                    gZone.active = false;
+                }
+            }
+            gPrevLevel = (int)level;
+            const int* rs = (const int*)(gBase + OFF_RSGLOBAL);
+            float W = (float)rs[RSGLOBAL_WIDTH / 4];
+            float H = (float)rs[RSGLOBAL_HEIGHT / 4];
+            if (W >= 100.0f && H >= 100.0f && W <= 10000.0f && H <= 10000.0f) {
+                gHudW = W; gHudH = H; gHudLevel = level; gHudPlayer = player;
+            }
         }
     }
-    gPrevLevel = (int)level;
-    if (level == 0) return;
+    HudDraw_orig();
+    if (cfg.debugBox && gHudW > 0.0f && DrawRect_fn) DrawDebugBox(1);
+    FlushSprites();
+}
 
-    const int* rs = (const int*)(gBase + OFF_RSGLOBAL);
-    float W = (float)rs[RSGLOBAL_WIDTH / 4];
-    float H = (float)rs[RSGLOBAL_HEIGHT / 4];
-    if (W < 100.0f || H < 100.0f || W > 10000.0f || H > 10000.0f) return;
-
-    DrawSearchZone();
-    DrawPoliceIcons(player, W, H, level);
+// el radar se dibuja dentro del HUD: aqui se pone la zona de busqueda y los iconos
+static void HudRadar_hook() {
+    HudRadar_orig();
+    if (!gRadarSeen) { gRadarSeen = true; Log("CHud::DrawRadar activo (pantalla %.0fx%.0f)", gHudW, gHudH); }
+    if (gHudW <= 0.0f || !DrawRect_fn) return;
+    if (cfg.debugBox) DrawDebugBox(0);
+    if (gHudLevel > 0 && gHudPlayer) {
+        DrawSearchZone();
+        DrawPoliceIcons(gHudPlayer, gHudW, gHudH, gHudLevel);
+    }
+    FlushSprites();
 }
 
 // ---------- carga ----------
@@ -1099,7 +1165,7 @@ ON_MOD_PRELOAD() {
     gCfgDir = aml->GetConfigPath();
     std::string logPath = gCfgDir + "/SAAI64.log";
     gLog = fopen(logPath.c_str(), "w");
-    Log("SAAI64 v0.5 (huida al marcar, robo de vehiculos, zona de busqueda en el radar, iconos corregidos)");
+    Log("SAAI64 v0.5.1 (dibujo de iconos y zona corregido, modo de prueba)");
 
     LoadConfig();
     Log("config: Enabled=%d RequireWitness=%d CallDelayMs=%d MaxCallers=%d WitnessRadius=%.1f CopRadius=%.1f SightArc=%.2f LineOfSight=%d",
@@ -1110,6 +1176,7 @@ ON_MOD_PRELOAD() {
     Log("config: iconos=%d Size=%.3f Right=%.3f Top=%.3f Gap=%.3f | zona=%d Radius=%.0f Alpha=%d RadarFit=%.2f",
         cfg.icons, cfg.iconSize, cfg.iconRight, cfg.iconTop, cfg.iconGap,
         cfg.searchZone, cfg.searchRadius, cfg.searchAlpha, cfg.radarFit);
+    Log("config: DrawMode=%d DebugBox=%d", cfg.drawMode, cfg.debugBox);
 
     gBase = aml->GetLib("libGTASA.so");
     gHandle = aml->GetLibHandle("libGTASA.so");
@@ -1137,6 +1204,14 @@ ON_MOD_PRELOAD() {
         "_ZN16CPedIntelligence24AddTaskEventResponseTempEP5CTaskb", OFF_ADDTASK_TEMP);
     DrawRect_fn = (DrawRect_t)FindFn("CSprite2d::DrawRect",
         "_ZN9CSprite28DrawRectERK5CRectRK5CRGBA", OFF_DRAWRECT);
+    DrawRect5_fn = (DrawRect5_t)FindFn("CSprite2d::DrawRect(4 colores)",
+        "_ZN9CSprite28DrawRectERK5CRectRK5CRGBAS5_S5_S5_", OFF_DRAWRECT5);
+    DrawRectXLU_fn = (DrawRect5_t)FindFn("CSprite2d::DrawRectXLU",
+        "_ZN9CSprite211DrawRectXLUERK5CRectRK5CRGBAS5_S5_S5_", OFF_DRAWRECTXLU);
+    VBEmpty_fn = (VoidBool_t)FindFn("CSprite2d::IsVertexBufferEmpty",
+        "_ZN9CSprite220IsVertexBufferEmptyEv", OFF_VB_EMPTY);
+    VBRender_fn = (VoidVoid_t)FindFn("CSprite2d::RenderVertexBuffer",
+        "_ZN9CSprite218RenderVertexBufferEv", OFF_VB_RENDER);
     RadarW2R_fn = (RadarXform_t)FindFn("CRadar::TransformRealWorldPointToRadarSpace",
         "_ZN6CRadar35TransformRealWorldPointToRadarSpaceER9CVector2DRKS0_", OFF_RADAR_W2R);
     RadarR2S_fn = (RadarXform_t)FindFn("CRadar::TransformRadarPointToScreenSpace",
@@ -1155,9 +1230,11 @@ ON_MOD_PRELOAD() {
     void* uf = FindFn("CWanted::UpdateEachFrame",
         "_ZN7CWanted15UpdateEachFrameEv", OFF_UPDATEEACHFRAME);
     void* hd = FindFn("CHud::Draw", "_ZN4CHud4DrawEv", OFF_HUD_DRAW);
+    void* hr = FindFn("CHud::DrawRadar", "_ZN4CHud9DrawRadarEv", OFF_HUD_DRAWRADAR);
 
     HookFn("RegisterCrime", rc, (void*)RegisterCrime_hook, (void**)&RegisterCrime_orig);
     HookFn("UpdateEachFrame", uf, (void*)UpdateEachFrame_hook, (void**)&UpdateEachFrame_orig);
     HookFn("CHud::Draw", hd, (void*)HudDraw_hook, (void**)&HudDraw_orig);
+    HookFn("CHud::DrawRadar", hr, (void*)HudRadar_hook, (void**)&HudRadar_orig);
     Log("listo");
 }
