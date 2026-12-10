@@ -11,7 +11,7 @@
 #include <string>
 #include <android/log.h>
 
-MYMOD(net.saai.saai64, SAAI64, 0.6, SAAI)
+MYMOD(net.saai.saai64, SAAI64, 0.61, SAAI)
 
 struct CVector { float x, y, z; };
 struct CVector2D { float x, y; };
@@ -65,6 +65,7 @@ static const int WEAPON_STRIDE   = 32;
 static const int PED_PLAYERDATA  = 1344;  // CPlayerPedData*
 static const int PLAYERDATA_WANTED  = 0;  // CWanted*
 static const int PLAYERDATA_CLOTHES = 8;  // CPedClothesDesc*
+static const int WANTED_STARS = 44;       // CWanted::m_WantedLevel (estrellas); en +0 estan los puntos de caos
 static const int PLACEABLE_POS   = 8;
 static const int PLACEABLE_MAT   = 24;
 static const int MAT_POS         = 48;
@@ -101,8 +102,8 @@ static struct {
     int searchAlpha = 90;
     float radarFit = 1.0f;
     int drawMode = 1;
-    int debugBox = 1;
-    int drawPoint = 6;
+    int debugBox = 0;
+    int drawPoint = 1;
     float witnessRadius = 25.0f;
     float copRadius = 40.0f;
     float sightArc = 2.4f;
@@ -157,7 +158,7 @@ static char* Trim(char* s) {
 
 static const char* DEFAULT_INI =
     "[General]\n"
-    "Version=7\n"
+    "Version=8\n"
     "Enabled=1\n"
     "\n"
     "[Witness]\n"
@@ -208,10 +209,10 @@ static const char* DEFAULT_INI =
     "Gap=0.008\n"
     "; modo de dibujo: 1 = normal | 2 = alternativo | 3 = alternativo con transparencia\n"
     "DrawMode=1\n"
-    "; 1 = dibuja arriba una cuadricula de cuadros de colores (7 columnas x 3 filas) para probar donde se puede dibujar\n"
-    "DebugBox=1\n"
-    "; columna (1 a 7) donde se dibujan los iconos reales; cambialo a la columna cuyos cuadros SI se ven\n"
-    "DrawPoint=6\n"
+    "; 1 = dibuja arriba cuadros de colores de prueba (columnas 1, 2 y 6)\n"
+    "DebugBox=0\n"
+    "; punto donde se dibujan los iconos: 1 = despues del HUD (recomendado) | 2 = junto al radar | 6 = dentro del radar\n"
+    "DrawPoint=1\n"
     "\n"
     "[SearchZone]\n"
     "; 1 = zona de busqueda en rojo en el radar\n"
@@ -240,7 +241,7 @@ static void LoadConfig() {
             char* val = Trim(eq + 1);
             bool secIcons = !strcasecmp(section, "[Icons]");
             bool secZone = !strcasecmp(section, "[SearchZone]");
-            if (!strcasecmp(key, "Version")) current = (atoi(val) >= 7);
+            if (!strcasecmp(key, "Version")) current = (atoi(val) >= 8);
             else if (!strcasecmp(key, "Enabled")) {
                 if (secIcons) cfg.icons = atoi(val);
                 else if (secZone) cfg.searchZone = atoi(val);
@@ -283,7 +284,7 @@ static void LoadConfig() {
         cfg.maxFleeMs = 12000; cfg.talkMs = 3000; cfg.reportCarTheft = 1;
         cfg.iconSize = 0.040f; cfg.iconRight = 0.957f; cfg.iconTop = 0.308f; cfg.iconGap = 0.008f;
         cfg.searchZone = 1; cfg.searchRadius = 180.0f; cfg.searchAlpha = 90; cfg.radarFit = 1.0f;
-        cfg.drawMode = 1; cfg.debugBox = 1; cfg.drawPoint = 6;
+        cfg.drawMode = 1; cfg.debugBox = 0; cfg.drawPoint = 1;
         FILE* w = fopen(path.c_str(), "w");
         if (w) { fputs(DEFAULT_INI, w); fclose(w); }
     }
@@ -1067,7 +1068,7 @@ static uint32_t ReadWantedLevel(const uint8_t* player) {
     const uint8_t* w = pdata ? *(const uint8_t* const*)(pdata + PLAYERDATA_WANTED) : nullptr;
     if (!w) w = (const uint8_t*)gWantedPtr;
     if (!w) return 0;
-    uint32_t level = *(const uint32_t*)w;
+    uint32_t level = *(const uint32_t*)(w + WANTED_STARS);
     return level > 6 ? 0 : level;
 }
 
@@ -1086,8 +1087,8 @@ static void DrawSearchZones(bool inMenu) {
     if (!gZoneLogged) { gZoneLogged = true; Log("zona de busqueda dibujada (%u zona(s), mapa=%d)", (unsigned)gZones.size(), (int)inMenu); }
 }
 
-static void DrawPoliceIcons(const uint8_t* player, float W, float H, uint32_t level) {
-    if (!cfg.icons || !DrawRect_fn) return;
+static bool DrawPoliceIcons(const uint8_t* player, float W, float H, uint32_t level) {
+    if (!cfg.icons || !DrawRect_fn) return false;
 
     // que iconos se muestran ahora (se apagan si cambias de ropa, guardas el arma o bajas del vehiculo)
     int icons[4]; int n = 0;
@@ -1112,7 +1113,7 @@ static void DrawPoliceIcons(const uint8_t* player, float W, float H, uint32_t le
                 level, gKnow.weapon, gKnow.attire, gKnow.appearance, gKnow.vehicle,
                 hasW, okAtt, okApp, inVeh);
         }
-        return;
+        return false;
     }
 
     float R = cfg.iconSize * H * 0.5f;
@@ -1127,6 +1128,7 @@ static void DrawPoliceIcons(const uint8_t* player, float W, float H, uint32_t le
         float cx = right - R - (float)(n - 1 - i) * (2.0f * R + gap);
         DrawIcon(icons[i], cx, cy, R);
     }
+    return true;
 }
 
 // estado del cuadro actual (se calcula antes de que el juego dibuje el HUD)
@@ -1161,9 +1163,11 @@ static void AtPoint(int n) {
     if (gPointCalls[n] == 1 || gPointCalls[n] == 300 || gPointCalls[n] == 3000)
         Log("punto %d: %d llamadas", n, gPointCalls[n]);
     if (gHudW <= 0.0f || !DrawRect_fn) return;
-    if (cfg.debugBox) DrawDebugMatrix(n);
-    if (cfg.drawPoint == n && gHudLevel > 0 && gHudPlayer) DrawPoliceIcons(gHudPlayer, gHudW, gHudH, gHudLevel);
-    FlushSprites();
+    bool drew = false;
+    if (cfg.debugBox) { DrawDebugMatrix(n); drew = true; }
+    if (cfg.drawPoint == n && gHudLevel > 0 && gHudPlayer)
+        drew = DrawPoliceIcons(gHudPlayer, gHudW, gHudH, gHudLevel) || drew;
+    if (drew) FlushSprites();
 }
 
 // punto 1: despues de CHud::Draw
@@ -1199,10 +1203,6 @@ static void HudDraw_hook() {
     static VoidVoid_t NAME##_orig = nullptr; \
     static void NAME##_hook() { NAME##_orig(); AtPoint(N); }
 POINT_HOOK(HudRadar, 2)        // despues de CHud::DrawRadar
-POINT_HOOK(HudAfterFade, 3)    // despues de CHud::DrawAfterFade
-POINT_HOOK(FontBuffer, 4)      // despues de CFont::RenderFontBuffer
-POINT_HOOK(Render2d, 5)        // despues de Render2dStuff
-POINT_HOOK(Render2dAfter, 7)   // despues de Render2dStuffAfterFade
 
 // punto 6: dentro del radar; aqui tambien se pinta la zona de busqueda (radar y mapa grande)
 typedef void (*GangOverlay_t)(bool);
@@ -1224,7 +1224,7 @@ ON_MOD_PRELOAD() {
     gCfgDir = aml->GetConfigPath();
     std::string logPath = gCfgDir + "/SAAI64.log";
     gLog = fopen(logPath.c_str(), "w");
-    Log("SAAI64 v0.6 (zona por barrios con el dibujo del juego + prueba de dibujo en 7 puntos)");
+    Log("SAAI64 v0.6.1 (nivel de estrellas corregido: iconos y zona por barrios)");
 
     LoadConfig();
     Log("config: Enabled=%d RequireWitness=%d CallDelayMs=%d MaxCallers=%d WitnessRadius=%.1f CopRadius=%.1f SightArc=%.2f LineOfSight=%d",
@@ -1292,20 +1292,12 @@ ON_MOD_PRELOAD() {
         "_ZN7CWanted15UpdateEachFrameEv", OFF_UPDATEEACHFRAME);
     void* hd = FindFn("CHud::Draw", "_ZN4CHud4DrawEv", OFF_HUD_DRAW);
     void* hr = FindFn("CHud::DrawRadar", "_ZN4CHud9DrawRadarEv", OFF_HUD_DRAWRADAR);
-    void* haf = FindFn("CHud::DrawAfterFade", "_ZN4CHud13DrawAfterFadeEv", OFF_HUD_AFTERFADE);
-    void* hfb = FindFn("CFont::RenderFontBuffer", "_ZN5CFont16RenderFontBufferEv", OFF_FONT_RENDER);
-    void* hr2d = FindFn("Render2dStuff", "_Z12Render2dStuffv", OFF_RENDER2D);
-    void* hr2da = FindFn("Render2dStuffAfterFade", "_Z22Render2dStuffAfterFadev", OFF_RENDER2D_AFTER);
     void* hgo = FindFn("CRadar::DrawRadarGangOverlay", "_ZN6CRadar20DrawRadarGangOverlayEb", OFF_GANGOVERLAY);
 
     HookFn("RegisterCrime", rc, (void*)RegisterCrime_hook, (void**)&RegisterCrime_orig);
     HookFn("UpdateEachFrame", uf, (void*)UpdateEachFrame_hook, (void**)&UpdateEachFrame_orig);
     HookFn("CHud::Draw", hd, (void*)HudDraw_hook, (void**)&HudDraw_orig);
     HookFn("CHud::DrawRadar", hr, (void*)HudRadar_hook, (void**)&HudRadar_orig);
-    HookFn("CHud::DrawAfterFade", haf, (void*)HudAfterFade_hook, (void**)&HudAfterFade_orig);
-    HookFn("CFont::RenderFontBuffer", hfb, (void*)FontBuffer_hook, (void**)&FontBuffer_orig);
-    HookFn("Render2dStuff", hr2d, (void*)Render2d_hook, (void**)&Render2d_orig);
-    HookFn("Render2dStuffAfterFade", hr2da, (void*)Render2dAfter_hook, (void**)&Render2dAfter_orig);
     HookFn("CRadar::DrawRadarGangOverlay", hgo, (void*)GangOverlay_hook, (void**)&GangOverlay_orig);
     Log("listo");
 }
