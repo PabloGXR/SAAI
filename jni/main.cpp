@@ -11,7 +11,7 @@
 #include <string>
 #include <android/log.h>
 
-MYMOD(net.saai.saai64, SAAI64, 0.61, SAAI)
+MYMOD(net.saai.saai64, SAAI64, 0.7, SAAI)
 
 struct CVector { float x, y, z; };
 struct CVector2D { float x, y; };
@@ -42,6 +42,11 @@ static const uintptr_t OFF_LOADALLMODELS    = 0x396b28;  // CStreaming::LoadAllR
 static const uintptr_t OFF_ADDWEAPONMODEL   = 0x59b174;  // CPed::AddWeaponModel
 static const uintptr_t OFF_REMOVEWEAPONMODEL = 0x59b2b4; // CPed::RemoveWeaponModel
 static const uintptr_t OFF_HUD_DRAWRADAR    = 0x51cff0;  // CHud::DrawRadar
+static const uintptr_t OFF_SETWANTED        = 0x505d2c;  // CWanted::SetWantedLevel
+static const uintptr_t OFF_SETWANTED_NODROP = 0x505eb4;  // CWanted::SetWantedLevelNoDrop
+static const uintptr_t OFF_CALCSCREEN       = 0x6e9df8;  // CSprite::CalcScreenCoors
+static const uintptr_t OFF_SETLOOKFLAG      = 0x597310;  // CPed::SetLookFlag(CEntity*, bool, bool)
+static const uintptr_t OFF_SETLOOKTIMER     = 0x59dc80;  // CPed::SetLookTimer
 static const uintptr_t OFF_HUD_AFTERFADE    = 0x51f9b0;  // CHud::DrawAfterFade
 static const uintptr_t OFF_FONT_RENDER      = 0x6ccea0;  // CFont::RenderFontBuffer
 static const uintptr_t OFF_RENDER2D         = 0x4d8994;  // Render2dStuff
@@ -65,6 +70,8 @@ static const int WEAPON_STRIDE   = 32;
 static const int PED_PLAYERDATA  = 1344;  // CPlayerPedData*
 static const int PLAYERDATA_WANTED  = 0;  // CWanted*
 static const int PLAYERDATA_CLOTHES = 8;  // CPedClothesDesc*
+static const int PED_LOCKON = 2272;        // CPed::m_pEntLockOnTarget (a quien apunta)
+static const int WANTED_BACKOFF = 30;     // CWanted: byte con banderas (bit 0 = la policia se retira)
 static const int WANTED_STARS = 44;       // CWanted::m_WantedLevel (estrellas); en +0 estan los puntos de caos
 static const int PLACEABLE_POS   = 8;
 static const int PLACEABLE_MAT   = 24;
@@ -104,6 +111,14 @@ static struct {
     int drawMode = 1;
     int debugBox = 0;
     int drawPoint = 1;
+    int suspicion = 1;
+    int arrows = 1;
+    int search = 1;
+    int escalateMs = 4000;
+    int hideMs = 4000;
+    int loseMs = 6000;
+    int memoryMs = 120000;
+    float arrowRadius = 70.0f;
     float witnessRadius = 25.0f;
     float copRadius = 40.0f;
     float sightArc = 2.4f;
@@ -158,7 +173,7 @@ static char* Trim(char* s) {
 
 static const char* DEFAULT_INI =
     "[General]\n"
-    "Version=8\n"
+    "Version=9\n"
     "Enabled=1\n"
     "\n"
     "[Witness]\n"
@@ -214,6 +229,24 @@ static const char* DEFAULT_INI =
     "; punto donde se dibujan los iconos: 1 = despues del HUD (recomendado) | 2 = junto al radar | 6 = dentro del radar\n"
     "DrawPoint=1\n"
     "\n"
+    "[Police]\n"
+    "; 1 = la policia reacciona a lo sospechoso (arma larga, apuntar, etc.) y te mira\n"
+    "Suspicion=1\n"
+    "; milisegundos apuntando a alguien delante de un policia antes de que te busquen\n"
+    "EscalateMs=4000\n"
+    "; 1 = flechas sobre la cabeza de policias alertas y de testigos que llaman\n"
+    "Arrows=1\n"
+    "; distancia (metros) a la que se ven las flechas de los policias que te buscan\n"
+    "ArrowRadius=70\n"
+    "; 1 = la policia no sabe donde estas mientras ningun policia te vea\n"
+    "Search=1\n"
+    "; milisegundos sin que te vea un policia para que pierdan tu ubicacion\n"
+    "HideMs=4000\n"
+    "; milisegundos fuera de la zona de busqueda (sin ser visto) para que te quiten las estrellas\n"
+    "LoseMs=6000\n"
+    "; milisegundos que se recuerda tu descripcion despues de escapar (si vuelves a la zona te pueden reconocer)\n"
+    "MemoryMs=120000\n"
+    "\n"
     "[SearchZone]\n"
     "; 1 = zona de busqueda en rojo en el radar\n"
     "Enabled=1\n"
@@ -241,7 +274,7 @@ static void LoadConfig() {
             char* val = Trim(eq + 1);
             bool secIcons = !strcasecmp(section, "[Icons]");
             bool secZone = !strcasecmp(section, "[SearchZone]");
-            if (!strcasecmp(key, "Version")) current = (atoi(val) >= 8);
+            if (!strcasecmp(key, "Version")) current = (atoi(val) >= 9);
             else if (!strcasecmp(key, "Enabled")) {
                 if (secIcons) cfg.icons = atoi(val);
                 else if (secZone) cfg.searchZone = atoi(val);
@@ -272,6 +305,14 @@ static void LoadConfig() {
             else if (!strcasecmp(key, "LogZones")) cfg.logZones = atoi(val);
             else if (!strcasecmp(key, "PhoneAnim")) cfg.phoneAnim = atoi(val);
             else if (!strcasecmp(key, "ReportCarTheft")) cfg.reportCarTheft = atoi(val);
+            else if (!strcasecmp(key, "Suspicion")) cfg.suspicion = atoi(val);
+            else if (!strcasecmp(key, "EscalateMs")) cfg.escalateMs = atoi(val);
+            else if (!strcasecmp(key, "Arrows")) cfg.arrows = atoi(val);
+            else if (!strcasecmp(key, "ArrowRadius")) cfg.arrowRadius = (float)atof(val);
+            else if (!strcasecmp(key, "Search")) cfg.search = atoi(val);
+            else if (!strcasecmp(key, "HideMs")) cfg.hideMs = atoi(val);
+            else if (!strcasecmp(key, "LoseMs")) cfg.loseMs = atoi(val);
+            else if (!strcasecmp(key, "MemoryMs")) cfg.memoryMs = atoi(val);
         }
         fclose(f);
     }
@@ -285,6 +326,8 @@ static void LoadConfig() {
         cfg.iconSize = 0.040f; cfg.iconRight = 0.957f; cfg.iconTop = 0.308f; cfg.iconGap = 0.008f;
         cfg.searchZone = 1; cfg.searchRadius = 180.0f; cfg.searchAlpha = 90; cfg.radarFit = 1.0f;
         cfg.drawMode = 1; cfg.debugBox = 0; cfg.drawPoint = 1;
+        cfg.suspicion = 1; cfg.arrows = 1; cfg.search = 1; cfg.escalateMs = 4000;
+        cfg.hideMs = 4000; cfg.loseMs = 6000; cfg.memoryMs = 120000; cfg.arrowRadius = 70.0f;
         FILE* w = fopen(path.c_str(), "w");
         if (w) { fputs(DEFAULT_INI, w); fclose(w); }
     }
@@ -319,6 +362,10 @@ typedef void (*FleeCtor_t)(void*, void*, bool, float, int, int, float);
 typedef void (*RadarXform_t)(CVector2D&, const CVector2D&);
 typedef void (*DrawRect_t)(const CRectF&, const CRGBA&);
 typedef void (*DrawArea_t)(const CRectF&, const CRGBA&, bool);
+typedef void (*SetWanted_t)(void*, int);
+typedef bool (*CalcScreen_t)(const CVector&, CVector*, float*, float*, bool, bool);
+typedef void (*SetLookFlag_t)(void*, void*, bool, bool);
+typedef void (*SetLookTimer_t)(void*, uint32_t);
 typedef void (*DrawRect5_t)(const CRectF&, const CRGBA&, const CRGBA&, const CRGBA&, const CRGBA&);
 typedef bool (*VoidBool_t)();
 typedef void (*VoidVoid_t)();
@@ -338,6 +385,11 @@ static RadarXform_t RadarR2S_fn = nullptr;
 static DrawRect_t DrawRect_fn = nullptr;
 static DrawRect5_t DrawRect5_fn = nullptr;
 static DrawArea_t DrawAreaOnRadar_fn = nullptr;
+static SetWanted_t SetWanted_fn = nullptr;
+static SetWanted_t SetWantedNoDrop_fn = nullptr;
+static CalcScreen_t CalcScreen_fn = nullptr;
+static SetLookFlag_t SetLookFlag_fn = nullptr;
+static SetLookTimer_t SetLookTimer_fn = nullptr;
 static DrawRect5_t DrawRectXLU_fn = nullptr;
 static VoidBool_t VBEmpty_fn = nullptr;
 static VoidVoid_t VBRender_fn = nullptr;
@@ -642,6 +694,245 @@ static bool CallValid(const Call& c, uint8_t* storage, uint8_t* flags, int size)
     return h > 0.0f;
 }
 
+// ---------- policia: sospecha, busqueda y memoria ----------
+static uint32_t ReadWantedLevel(const uint8_t* player);
+
+static uint8_t* WantedPtr(const uint8_t* player) {
+    const uint8_t* pdata = *(const uint8_t* const*)(player + PED_PLAYERDATA);
+    uint8_t* w = pdata ? *(uint8_t* const*)(pdata + PLAYERDATA_WANTED) : nullptr;
+    if (!w) w = (uint8_t*)gWantedPtr;
+    return w;
+}
+
+static bool gBackOffByUs = false;   // la policia "se retira" (no sabe donde estas) por orden nuestra
+static uint32_t gLastSeen = 0;      // ultima vez que un policia te reconocio
+static int gSuspicion = 0;          // 0 a 3
+
+static void SetBackOff(const uint8_t* player, bool on) {
+    uint8_t* w = WantedPtr(player);
+    if (!w) return;
+    if (on) { w[WANTED_BACKOFF] |= 1; gBackOffByUs = true; }
+    else if (gBackOffByUs) { w[WANTED_BACKOFF] &= (uint8_t)~1; gBackOffByUs = false; }
+}
+
+static bool PointInZones(const std::vector<ZoneRect>& zs, float x, float y) {
+    if (zs.empty()) return true;
+    for (const auto& z : zs)
+        if (x >= z.x1 && x <= z.x2 && y >= z.y1 && y <= z.y2) return true;
+    return false;
+}
+
+// memoria de la descripcion despues de escapar: si vuelves a la zona te pueden reconocer
+struct ColdMemory {
+    bool valid = false;
+    std::vector<ZoneRect> zones;
+    Knowledge know;
+    uint32_t level = 0;
+    uint32_t until = 0;
+};
+static ColdMemory gCold;
+
+static void SaveColdMemory(uint32_t level) {
+    if (gZones.empty() || cfg.memoryMs <= 0) return;
+    gCold.valid = true;
+    gCold.zones = gZones;
+    gCold.know = gKnow;
+    gCold.level = level;
+    gCold.until = GameNow() + (uint32_t)cfg.memoryMs;
+    LogC("[policia] te perdieron; la zona recuerda tu descripcion por %d s", cfg.memoryMs / 1000);
+}
+
+// tiradas de "te reconocen o no" (50 %) por policia y por apariencia
+struct RollRec { int idx; uint8_t flag; uint32_t state; bool result; uint32_t until; };
+static std::vector<RollRec> gRolls;
+
+static bool RollFor(int idx, uint8_t flag, uint32_t state, uint32_t now) {
+    for (auto& r : gRolls)
+        if (r.idx == idx && r.flag == flag && r.state == state && (int32_t)(now - r.until) < 0) return r.result;
+    bool res = (rand() & 1) != 0;
+    if (gRolls.size() > 48) gRolls.erase(gRolls.begin());
+    gRolls.push_back({ idx, flag, state, res, now + 30000 });
+    return res;
+}
+
+static bool IsLongWeapon(int t) {
+    return t == 25 || t == 26 || t == 27 || t == 30 || t == 31 || t == 33 || t == 34 ||
+           t == 35 || t == 36 || t == 37 || t == 38 || t == 39;
+}
+
+static int PlayerWeaponType(const uint8_t* ped) {
+    unsigned v = *(const uint8_t*)(ped + PED_CURWEAPON);
+    if (v <= 12) return *(const int*)(ped + PED_WEAPONSLOTS + WEAPON_STRIDE * (int)v);
+    return (int)v;
+}
+
+// 0 = nada | 1 = arma larga a la vista | 2 = apuntando un arma | 3 = apuntando a alguien o con arma larga apuntando
+static int CalcSuspicion(const uint8_t* player) {
+    if (!cfg.suspicion || PedInVehicle(player) || !PlayerHasWeapon(player)) return 0;
+    int wt = PlayerWeaponType(player);
+    bool aiming = ((*(const uint32_t*)(player + PED_FLAGS)) >> 4) & 1;
+    bool lock = *(void* const*)(player + PED_LOCKON) != nullptr;
+    int s = IsLongWeapon(wt) ? 1 : 0;
+    if (aiming) s = 2;
+    if (aiming && (lock || IsLongWeapon(wt))) s = 3;
+    return s;
+}
+
+static bool CanSeeFrom(uint8_t* p, void* player, const CVector& pp, float radius) {
+    CVector wp; GetPos(p, wp);
+    float dx = wp.x - pp.x, dy = wp.y - pp.y, dz = wp.z - pp.z;
+    if (dx * dx + dy * dy + dz * dz > radius * radius) return false;
+    if (CanSeeEntity_fn && !CanSeeEntity_fn(p, player, cfg.sightArc)) return false;
+    if (cfg.lineOfSight && LineOfSight_fn) {
+        CVector a = { wp.x, wp.y, wp.z + 0.6f };
+        CVector b = { pp.x, pp.y, pp.z + 0.6f };
+        if (!LineOfSight_fn(a, b, true, false, false, false, false, false, false)) return false;
+    }
+    return true;
+}
+
+// el policia que te ve: lo que sabe coincide (ropa, apariencia o vehiculo) o hay 50 % de que te reconozca
+static bool CopRecognizes(const Knowledge& k, int idx, uint8_t flag, const uint8_t* player, uint32_t now, bool& vehicleChanged) {
+    uint32_t a = 0, b = 0;
+    bool ok = ClothesKeys(player, a, b);
+    bool inV = PedInVehicle(player);
+    void* v = inV ? *(void* const*)(player + PED_VEHICLE) : nullptr;
+    bool vehKnown = inV && k.vehicle && v == k.vehPtr;
+    bool vehUnknown = inV && !vehKnown;
+    bool known = (ok && ((k.attire && a == k.attireKey) || (k.appearance && b == k.appKey))) || vehKnown;
+    vehicleChanged = vehUnknown;
+    if (known && !vehUnknown) return true;
+    uint32_t state = Fnv(Fnv(Fnv(2166136261u, a), b), (uint32_t)(uintptr_t)v);
+    return RollFor(idx, flag, state, now);
+}
+
+struct ArrowSrc { int idx; uint8_t flag; int level; };
+static std::vector<ArrowSrc> gCopArrows;
+
+static void Escape(const uint8_t* player, uint32_t level) {
+    SaveColdMemory(level);
+    uint8_t* w = WantedPtr(player);
+    SetBackOff(player, false);
+    if (w && SetWanted_fn) SetWanted_fn(w, 0);
+    gKnow = Knowledge();
+    gZones.clear();
+    LogC("[policia] saliste de la zona sin que te vieran: te quitan las estrellas");
+}
+
+static void UpdatePolice() {
+    if (!cfg.enabled || !FindPlayerPed_fn) return;
+    uint32_t now = GameNow();
+    static uint32_t last = 0;
+    static uint32_t prevLevel = 0;
+    static uint32_t s3Since = 0;
+    static uint32_t zoneStamp = 0;
+    if ((int32_t)(now - last) < 200) return;
+    last = now;
+
+    uint8_t* player = (uint8_t*)FindPlayerPed_fn(0);
+    uint8_t *storage = nullptr, *flags = nullptr; int size = 0;
+    if (!player || !GetPedPool(&storage, &flags, &size) || !gElemSize) { gCopArrows.clear(); return; }
+
+    uint32_t level = ReadWantedLevel(player);
+    if (level > 0 && prevLevel == 0) gLastSeen = now;
+    prevLevel = level;
+
+    int sus = CalcSuspicion(player);
+    gSuspicion = sus;
+    CVector pp; GetPos(player, pp);
+    gCopArrows.clear();
+
+    if (gCold.valid && (int32_t)(now - gCold.until) >= 0) gCold.valid = false;
+    bool inCold = (level == 0 && gCold.valid && PointInZones(gCold.zones, pp.x, pp.y));
+    bool anySees = false, seenRecognized = false, restored = false;
+
+    for (int i = 0; i < size; i++) {
+        uint8_t fl = flags[i];
+        if (fl & 0x80) continue;
+        uint8_t* p = storage + (size_t)i * gElemSize;
+        if (p == player) continue;
+        if (!(*(float*)(p + PED_HEALTH) > 0.0f)) continue;
+        if (*(int*)(p + PED_TYPE) != PEDTYPE_COP) continue;
+
+        CVector cp; GetPos(p, cp);
+        float dx = cp.x - pp.x, dy = cp.y - pp.y, dz = cp.z - pp.z;
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        bool sees = CanSeeFrom(p, player, pp, cfg.copRadius);
+        bool pursuing = level > 0 && dist <= cfg.arrowRadius;
+
+        if (sees) {
+            anySees = true;
+            // sospechoso: el policia te mira
+            if (sus >= 1 && SetLookFlag_fn && !PedInVehicle(p)) {
+                SetLookFlag_fn(p, player, false, false);
+                if (SetLookTimer_fn) SetLookTimer_fn(p, 1500);
+            }
+            if (level > 0) {
+                bool vc = false;
+                if (CopRecognizes(gKnow, i, fl, player, now, vc)) {
+                    seenRecognized = true;
+                    if (vc && PedInVehicle(player)) {   // ya conocen tu nuevo vehiculo
+                        gKnow.vehicle = true;
+                        gKnow.vehPtr = *(void**)(player + PED_VEHICLE);
+                    }
+                }
+            } else if (inCold && !restored) {
+                bool vc = false;
+                if (CopRecognizes(gCold.know, i, fl, player, now, vc)) {
+                    // vuelves a la zona donde te buscaban y un policia te reconoce
+                    uint8_t* w = WantedPtr(player);
+                    uint32_t lvl = gCold.level > 1 ? gCold.level - 1 : 1;
+                    if (w && SetWantedNoDrop_fn) SetWantedNoDrop_fn(w, (int)lvl);
+                    gZones = gCold.zones;
+                    gKnow = gCold.know;
+                    gCold.valid = false;
+                    gLastSeen = now;
+                    gLastLearn = now;
+                    restored = true;
+                    LogC("[policia] volviste a la zona y un policia te reconocio (estrellas: %u)", lvl);
+                }
+            }
+        }
+
+        int lv = -1;
+        if (sees && sus >= 1) lv = sus;
+        else if (pursuing) lv = 0;
+        if (lv >= 0 && gCopArrows.size() < 10) gCopArrows.push_back({ i, fl, lv });
+    }
+
+    // sospecha maxima sostenida delante de un policia: empiezan a buscarte
+    if (cfg.suspicion && level == 0 && sus >= 3 && anySees) {
+        if (!s3Since) s3Since = now;
+        else if ((int32_t)(now - s3Since) >= cfg.escalateMs) {
+            uint8_t* w = WantedPtr(player);
+            if (w && SetWantedNoDrop_fn) {
+                SetWantedNoDrop_fn(w, 1);
+                Learn(TakeSnapshot(player));
+                LogC("[policia] te vieron apuntando delante de un policia: te buscan");
+            }
+            s3Since = 0;
+        }
+    } else {
+        s3Since = 0;
+    }
+
+    bool ours = !gZones.empty() || gKnow.weapon || gKnow.vehicle || gKnow.attire || gKnow.appearance;
+    if (level > 0 && ours) {
+        bool recentLearn = (int32_t)(now - gLastLearn) < 1500;
+        if (seenRecognized || recentLearn) {
+            gLastSeen = now;
+            if (gBackOffByUs) { SetBackOff(player, false); LogC("[policia] te vieron: vuelven a perseguirte"); }
+            if (seenRecognized && (int32_t)(now - zoneStamp) >= 2500) { zoneStamp = now; AddZoneAt(pp.x, pp.y, pp.z); }
+        } else if (cfg.search && (int32_t)(now - gLastSeen) > cfg.hideMs) {
+            if (!gBackOffByUs) { SetBackOff(player, true); LogC("[policia] ya no saben donde estas"); }
+        }
+        if (cfg.search && !PointInZones(gZones, pp.x, pp.y) && (int32_t)(now - gLastSeen) > cfg.loseMs)
+            Escape(player, level);
+    } else if (gBackOffByUs) {
+        SetBackOff(player, false);
+    }
+}
+
 typedef void (*RegisterCrime_t)(void*, int, const CVector&, uint64_t, bool);
 static RegisterCrime_t RegisterCrime_orig = nullptr;
 
@@ -891,6 +1182,7 @@ static UpdateEachFrame_t UpdateEachFrame_orig = nullptr;
 static void UpdateEachFrame_hook(void* self) {
     UpdateEachFrame_orig(self);
     PollVehicleTheft();
+    UpdatePolice();
     if (gPending.empty() && gCalls.empty()) return;
 
     uint8_t *storage = nullptr, *flags = nullptr; int size = 0;
@@ -998,62 +1290,43 @@ static void FillTriangle(float cx, float topY, float botY, float halfBase, const
     }
 }
 
-static void GlyphWeapon(float cx, float cy, float R, const CRGBA& w) {
-    FillRect(cx - 0.60f * R, cy - 0.30f * R, cx + 0.62f * R, cy - 0.04f * R, w);   // corredera
-    FillRect(cx - 0.52f * R, cy - 0.04f * R, cx - 0.20f * R, cy + 0.22f * R, w);   // empunadura
-    FillRect(cx - 0.58f * R, cy + 0.22f * R, cx - 0.28f * R, cy + 0.50f * R, w);
-    FillRect(cx - 0.20f * R, cy - 0.04f * R, cx + 0.24f * R, cy + 0.06f * R, w);   // guardamonte
-    FillRect(cx + 0.16f * R, cy + 0.06f * R, cx + 0.24f * R, cy + 0.20f * R, w);
-}
-
-static void GlyphCar(float cx, float cy, float R, const CRGBA& w, const CRGBA& bg) {
-    FillRect(cx - 0.66f * R, cy - 0.02f * R, cx + 0.66f * R, cy + 0.30f * R, w);   // carroceria
-    FillRect(cx - 0.50f * R, cy - 0.12f * R, cx + 0.42f * R, cy - 0.02f * R, w);
-    FillRect(cx - 0.36f * R, cy - 0.30f * R, cx + 0.26f * R, cy - 0.12f * R, w);   // techo
-    FillRect(cx - 0.28f * R, cy - 0.24f * R, cx - 0.02f * R, cy - 0.10f * R, bg);  // ventanas
-    FillRect(cx + 0.04f * R, cy - 0.24f * R, cx + 0.18f * R, cy - 0.10f * R, bg);
-    FillCircle(cx - 0.38f * R, cy + 0.32f * R, 0.17f * R, w);                      // ruedas
-    FillCircle(cx - 0.38f * R, cy + 0.32f * R, 0.08f * R, bg);
-    FillCircle(cx + 0.38f * R, cy + 0.32f * R, 0.17f * R, w);
-    FillCircle(cx + 0.38f * R, cy + 0.32f * R, 0.08f * R, bg);
-}
-
-static void GlyphHanger(float cx, float cy, float R, const CRGBA& w, const CRGBA& bg) {
-    FillCircle(cx, cy - 0.42f * R, 0.15f * R, w);                                   // gancho
-    FillCircle(cx, cy - 0.42f * R, 0.07f * R, bg);
-    FillRect(cx - 0.04f * R, cy - 0.30f * R, cx + 0.04f * R, cy - 0.16f * R, w);   // cuello
-    FillTriangle(cx, cy - 0.18f * R, cy + 0.34f * R, 0.64f * R, w);                 // percha
-    FillTriangle(cx, cy - 0.04f * R, cy + 0.26f * R, 0.46f * R, bg);
-    FillRect(cx - 0.64f * R, cy + 0.28f * R, cx + 0.64f * R, cy + 0.36f * R, w);   // barra
-}
-
-static void GlyphHead(float cx, float cy, float R, const CRGBA& w) {
-    FillCircle(cx, cy - 0.20f * R, 0.26f * R, w);                                   // cabeza
-    float y0 = cy + 0.14f * R, y1 = cy + 0.56f * R;
-    float step = (y1 - y0) / 12.0f;
-    if (step < 1.0f) step = 1.0f;
-    for (float y = y0; y < y1; y += step) {
-        float t = 1.0f - (y + step * 0.5f - y0) / (y1 - y0);
-        float hw = 0.58f * R * sqrtf(fmaxf(0.0f, 1.0f - t * t));                    // hombros
-        FillRect(cx - hw, y, cx + hw, y + step + 0.5f, w);
-    }
-}
+struct IconRect { uint8_t x, y, w, h, c; };
+static const int ICON_GRID = 48;
+static const IconRect ICON_HEAD[] = {{20,8,8,1,1},{20,9,9,1,1},{18,10,13,1,1},{18,11,14,1,1},{17,12,15,1,1},{16,13,16,1,1},{16,14,17,6,1},{16,20,16,1,1},{17,21,15,3,1},{18,24,13,1,1},{18,25,12,1,1},{19,26,11,1,1},{20,27,9,1,1},{21,28,7,1,1},{21,29,6,1,1},{18,33,2,1,1},{29,33,2,1,1},{18,34,3,1,1},{28,34,3,1,1},{14,35,21,2,1},{16,37,17,1,1},{18,38,13,1,1},{21,7,7,1,2},{28,8,1,1,2},{18,9,2,1,2},{29,9,2,1,2},{31,10,1,1,2},{17,11,1,1,2},{16,12,1,1,2},{32,11,1,3,2},{15,15,1,2,2},{16,21,1,3,2},{32,20,1,4,2},{17,24,1,1,2},{31,24,1,1,2},{18,26,1,1,2},{30,25,1,2,2},{19,27,1,1,2},{29,27,1,1,2},{20,28,1,1,2},{28,28,1,1,2},{27,29,1,1,2},{22,30,5,1,2},{18,32,2,1,2},{29,32,2,1,2},{20,33,1,1,2},{28,33,1,1,2},{16,34,2,1,2},{21,34,1,1,2},{26,34,2,1,2},{31,34,1,1,2},{13,35,1,2,2},{35,35,1,2,2},{14,37,2,1,2},{33,37,2,1,2},{16,38,2,1,2},{31,38,2,1,2}};
+static const int ICON_HEAD_N = (int)(sizeof(ICON_HEAD) / sizeof(ICON_HEAD[0]));
+static const IconRect ICON_HANGER[] = {{23,7,3,1,1},{21,8,7,1,1},{20,9,3,1,1},{26,9,2,1,1},{19,10,3,1,1},{20,11,1,1,1},{27,10,2,3,1},{27,13,1,1,1},{25,14,3,1,1},{24,15,3,1,1},{23,16,3,1,1},{23,17,2,1,1},{23,18,3,2,1},{22,20,5,1,1},{20,21,8,1,1},{19,22,4,1,1},{26,22,3,1,1},{17,23,5,1,1},{27,23,4,1,1},{16,24,5,1,1},{28,24,4,1,1},{15,25,5,1,1},{29,25,4,1,1},{14,26,5,1,1},{30,26,4,1,1},{12,27,6,1,1},{31,27,5,1,1},{12,28,4,1,1},{32,28,5,1,1},{10,29,5,1,1},{33,29,5,1,1},{9,30,4,1,1},{35,30,4,1,1},{9,31,3,1,1},{8,32,4,1,1},{36,31,4,2,1},{9,33,5,1,1},{16,33,16,1,1},{34,33,5,1,1},{10,34,29,1,1},{11,35,26,1,1},{23,6,3,1,2},{21,7,2,1,2},{26,7,1,1,2},{20,8,1,1,2},{23,9,3,1,2},{28,8,1,2,2},{18,10,1,1,2},{22,10,1,1,2},{26,10,1,1,2},{19,11,1,1,2},{21,11,1,1,2},{29,10,1,2,2},{26,12,1,2,2},{24,14,1,1,2},{28,13,1,2,2},{23,15,1,1,2},{27,15,1,1,2},{26,16,1,1,2},{25,17,1,1,2},{22,16,1,4,2},{26,19,1,1,2},{20,20,2,1,2},{27,20,1,1,2},{19,21,1,1,2},{28,21,1,1,2},{18,22,1,1,2},{23,22,3,1,2},{29,22,1,1,2},{16,23,1,1,2},{22,23,1,1,2},{25,23,2,1,2},{31,23,1,1,2},{15,24,1,1,2},{21,24,1,1,2},{26,24,2,1,2},{32,24,1,1,2},{14,25,1,1,2},{20,25,1,1,2},{27,25,2,1,2},{33,25,1,1,2},{13,26,1,1,2},{19,26,1,1,2},{29,26,1,1,2},{34,26,1,1,2},{30,27,1,1,2},{36,27,1,1,2},{11,28,1,1,2},{16,28,1,1,2},{31,28,1,1,2},{37,28,1,1,2},{9,29,1,1,2},{15,29,1,1,2},{38,29,1,1,2},{13,30,2,1,2},{33,30,2,1,2},{39,30,1,1,2},{8,30,1,2,2},{12,31,1,2,2},{35,31,1,2,2},{40,31,1,2,2},{8,33,1,1,2},{14,33,2,1,2},{32,33,2,1,2},{39,33,2,1,2},{8,34,2,1,2},{39,34,1,1,2},{10,35,1,1,2},{37,35,2,1,2},{11,36,26,1,2}};
+static const int ICON_HANGER_N = (int)(sizeof(ICON_HANGER) / sizeof(ICON_HANGER[0]));
+static const IconRect ICON_CAR[] = {{19,10,19,1,1},{18,11,21,1,1},{17,12,3,1,1},{37,12,2,1,1},{16,13,3,1,1},{37,13,3,1,1},{38,14,2,1,1},{16,14,2,2,1},{38,15,3,1,1},{11,16,7,1,1},{39,16,6,1,1},{11,17,6,1,1},{40,17,5,1,1},{12,18,4,1,1},{40,18,4,1,1},{13,19,3,1,1},{40,19,3,1,1},{13,20,4,1,1},{20,20,16,1,1},{39,20,4,1,1},{13,21,30,1,1},{12,22,32,1,1},{11,23,34,1,1},{11,24,3,1,1},{20,24,15,1,1},{11,25,2,3,1},{21,25,14,3,1},{42,24,3,4,1},{11,28,3,1,1},{20,28,15,1,1},{41,28,4,1,1},{11,29,34,3,1},{11,32,7,1,1},{38,32,7,1,1},{39,33,5,2,1},{11,33,6,3,1},{39,35,4,1,1},{19,9,18,1,2},{18,10,1,1,2},{38,10,1,1,2},{17,11,1,1,2},{16,12,1,1,2},{20,12,17,1,2},{39,12,1,1,2},{19,13,1,1,2},{40,14,1,1,2},{14,15,2,1,2},{18,14,1,2,2},{37,14,1,2,2},{41,15,1,1,2},{38,16,1,1,2},{10,16,1,2,2},{17,17,1,1,2},{10,18,2,1,2},{44,18,1,1,2},{16,18,1,2,2},{39,17,1,3,2},{43,19,1,1,2},{17,20,3,1,2},{36,20,3,1,2},{12,19,1,3,2},{43,21,1,1,2},{10,22,2,1,2},{44,22,1,1,2},{17,24,3,1,2},{35,24,3,1,2},{41,24,1,1,2},{35,25,1,1,2},{13,25,1,3,2},{20,25,1,3,2},{41,27,1,1,2},{14,28,6,1,2},{35,28,6,1,2},{45,23,1,7,2},{18,32,20,1,2},{10,23,1,13,2},{17,33,1,3,2},{38,33,1,3,2},{11,36,6,1,2},{39,36,3,1,2}};
+static const int ICON_CAR_N = (int)(sizeof(ICON_CAR) / sizeof(ICON_CAR[0]));
+static const IconRect ICON_GUN[] = {{12,12,29,1,1},{11,13,30,2,1},{10,15,31,4,1},{11,19,13,1,1},{30,19,5,1,1},{39,19,1,1,1},{31,20,2,3,1},{12,20,10,4,1},{31,23,1,1,1},{12,24,11,1,1},{29,24,3,1,1},{11,25,20,1,1},{10,26,20,1,1},{10,27,10,2,1},{9,29,11,1,1},{8,30,11,2,1},{8,32,10,1,1},{7,33,11,1,1},{8,34,9,1,1},{12,11,29,1,2},{11,12,1,1,2},{10,13,1,2,2},{9,16,1,3,2},{41,12,1,7,2},{10,19,1,1,2},{24,19,6,1,2},{35,19,4,1,2},{40,19,2,1,2},{11,20,1,1,2},{22,20,2,1,2},{30,20,1,1,2},{33,20,2,1,2},{22,21,1,1,2},{11,23,1,1,2},{30,22,1,2,2},{10,24,2,1,2},{23,24,6,1,2},{32,23,1,2,2},{10,25,1,1,2},{31,25,1,1,2},{30,26,1,1,2},{9,27,1,1,2},{20,27,10,1,2},{8,28,2,1,2},{8,29,1,1,2},{19,30,1,2,2},{7,31,1,2,2},{6,33,1,1,2},{18,32,1,2,2},{6,34,2,1,2},{17,34,1,1,2},{7,35,11,1,2}};
+static const int ICON_GUN_N = (int)(sizeof(ICON_GUN) / sizeof(ICON_GUN[0]));
 
 enum { ICON_APPEARANCE = 0, ICON_ATTIRE = 1, ICON_VEHICLE = 2, ICON_WEAPON = 3 };
 
+// iconos redondos rojos de la imagen de referencia (circulo + simbolo blanco)
 static void DrawIcon(int kind, float cx, float cy, float R) {
-    const CRGBA ring = { 205, 55, 48, 255 };
-    const CRGBA fill = { 118, 16, 20, 240 };
-    const CRGBA white = { 255, 255, 255, 255 };
+    const CRGBA ring = { 150, 45, 42, 255 };
+    const CRGBA fill = { 112, 28, 30, 255 };
+    const CRGBA w1 = { 255, 255, 255, 255 };
+    const CRGBA w2 = { 255, 255, 255, 150 };
     FillCircle(cx, cy, R, ring);
-    FillCircle(cx, cy, R * 0.86f, fill);
+    FillCircle(cx, cy, R * 0.94f, fill);
+    const IconRect* rs = nullptr; int n = 0;
     switch (kind) {
-        case ICON_APPEARANCE: GlyphHead(cx, cy, R, white); break;
-        case ICON_ATTIRE:     GlyphHanger(cx, cy, R, white, fill); break;
-        case ICON_VEHICLE:    GlyphCar(cx, cy, R, white, fill); break;
-        case ICON_WEAPON:     GlyphWeapon(cx, cy, R, white); break;
+        case ICON_APPEARANCE: rs = ICON_HEAD;   n = ICON_HEAD_N;   break;
+        case ICON_ATTIRE:     rs = ICON_HANGER; n = ICON_HANGER_N; break;
+        case ICON_VEHICLE:    rs = ICON_CAR;    n = ICON_CAR_N;    break;
+        case ICON_WEAPON:     rs = ICON_GUN;    n = ICON_GUN_N;    break;
+    }
+    float s = (2.0f * R) / (float)ICON_GRID;
+    float ox = cx - R, oy = cy - R;
+    for (int i = 0; i < n; i++) {
+        const IconRect& r = rs[i];
+        FillRect(ox + r.x * s, oy + r.y * s, ox + (r.x + r.w) * s + 0.4f, oy + (r.y + r.h) * s + 0.4f, r.c == 1 ? w1 : w2);
     }
 }
+
+static const uint8_t* gHudPlayerPtr = nullptr;
 
 typedef void (*HudDraw_t)();
 static HudDraw_t HudDraw_orig = nullptr;
@@ -1131,6 +1404,86 @@ static bool DrawPoliceIcons(const uint8_t* player, float W, float H, uint32_t le
     return true;
 }
 
+// ---------- flechas sobre la cabeza ----------
+static void FillTriDown(float cx, float topY, float tipY, float halfW, const CRGBA& c) {
+    float h = tipY - topY;
+    if (h < 2.0f) return;
+    float step = h / 14.0f;
+    if (step < 1.0f) step = 1.0f;
+    for (float y = topY; y < tipY; y += step) {
+        float t = (y + step * 0.5f - topY) / h;
+        float hw = halfW * (1.0f - t);
+        if (hw > 0.3f) FillRect(cx - hw, y, cx + hw, y + step + 0.5f, c);
+    }
+}
+
+// flecha hacia abajo: relleno azul marino (amarillo si es testigo) con borde claro difuminado
+static void DrawArrow(float cx, float tipY, float sz, bool yellow) {
+    CRGBA glow  = yellow ? CRGBA{ 255, 232, 110, 255 } : CRGBA{ 110, 185, 255, 255 };
+    CRGBA border = yellow ? CRGBA{ 255, 240, 150, 240 } : CRGBA{ 130, 195, 255, 240 };
+    CRGBA inner = yellow ? CRGBA{ 245, 190, 15, 255 } : CRGBA{ 14, 32, 92, 255 };
+    float topY = tipY - sz, halfW = sz * 0.60f;
+    const float ex[3] = { sz * 0.34f, sz * 0.22f, sz * 0.11f };
+    const uint8_t ga[3] = { 22, 36, 60 };
+    for (int k = 0; k < 3; k++) {
+        CRGBA g = glow; g.a = ga[k];
+        FillTriDown(cx, topY - ex[k] * 0.8f, tipY + ex[k] * 0.9f, halfW + ex[k], g);
+    }
+    FillTriDown(cx, topY, tipY, halfW, border);
+    float in = sz * 0.16f;
+    FillTriDown(cx, topY + in * 0.55f, tipY - in * 0.95f, halfW - in * 0.9f, inner);
+}
+
+static bool gArrowLogged = false;
+
+// nivel de parpadeo: 0 fija | 1 lenta | 2 media | 3 rapida (segun lo sospechoso que pareces)
+static bool ArrowOn(int level, uint32_t now) {
+    float f = level == 1 ? 1.4f : (level == 2 ? 2.8f : (level >= 3 ? 5.5f : 0.0f));
+    if (f <= 0.0f) return true;
+    return sinf((float)now * 0.001f * 6.2832f * f) > -0.25f;
+}
+
+static bool ArrowForPed(uint8_t* storage, uint8_t* flags, int size, int idx, uint8_t flag, bool yellow, int level,
+                        float W, float H, const CVector& pp, uint32_t now) {
+    if (idx < 0 || idx >= size || flags[idx] != flag) return false;
+    uint8_t* p = storage + (size_t)idx * gElemSize;
+    if (!(*(float*)(p + PED_HEALTH) > 0.0f)) return false;
+    if (!ArrowOn(level, now)) return false;
+    CVector wp; GetPos(p, wp);
+    CVector above = { wp.x, wp.y, wp.z + 1.25f }, out = { 0, 0, 0 };
+    float w = 0.0f, h = 0.0f;
+    if (!CalcScreen_fn(above, &out, &w, &h, true, true)) return false;
+    if (out.x < 0.0f || out.x > W || out.y < 0.0f || out.y > H) return false;
+    float dx = wp.x - pp.x, dy = wp.y - pp.y, dz = wp.z - pp.z;
+    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    float scale = 16.0f / (dist + 6.0f);
+    if (scale < 0.55f) scale = 0.55f;
+    if (scale > 1.15f) scale = 1.15f;
+    float sz = 0.030f * H * scale;
+    if (!gArrowLogged) {
+        gArrowLogged = true;
+        Log("flecha: pantalla (%.0f,%.0f) de %.0fx%.0f tam=%.1f", out.x, out.y, W, H, sz);
+    }
+    DrawArrow(out.x, out.y - sz * 0.15f, sz, yellow);
+    return true;
+}
+
+static bool DrawPoliceArrows(float W, float H) {
+    if (!cfg.arrows || !CalcScreen_fn || !DrawRect_fn || !gHudPlayerPtr) return false;
+    uint8_t *storage = nullptr, *flags = nullptr; int size = 0;
+    if (!gElemSize || !GetPedPool(&storage, &flags, &size)) return false;
+    uint32_t now = GameNow();
+    CVector pp; GetPos(gHudPlayerPtr, pp);
+    bool drew = false;
+    for (const auto& a : gCopArrows)
+        drew = ArrowForPed(storage, flags, size, a.idx, a.flag, false, a.level, W, H, pp, now) || drew;
+    for (const auto& c : gCalls) {
+        if (c.dead) continue;
+        drew = ArrowForPed(storage, flags, size, c.idx, c.flag, true, 0, W, H, pp, now) || drew;
+    }
+    return drew;
+}
+
 // estado del cuadro actual (se calcula antes de que el juego dibuje el HUD)
 static uint32_t gHudLevel = 0;
 static float gHudW = 0.0f, gHudH = 0.0f;
@@ -1167,6 +1520,8 @@ static void AtPoint(int n) {
     if (cfg.debugBox) { DrawDebugMatrix(n); drew = true; }
     if (cfg.drawPoint == n && gHudLevel > 0 && gHudPlayer)
         drew = DrawPoliceIcons(gHudPlayer, gHudW, gHudH, gHudLevel) || drew;
+    if (cfg.drawPoint == n && gHudPlayer)
+        drew = DrawPoliceArrows(gHudW, gHudH) || drew;
     if (drew) FlushSprites();
 }
 
@@ -1182,6 +1537,7 @@ static void HudDraw_hook() {
                 // lo que sabe la policia se borra al perder las estrellas (o si nunca llegaron a subir)
                 bool any = gKnow.weapon || gKnow.vehicle || gKnow.attire || gKnow.appearance || !gZones.empty();
                 if (any && (gPrevLevel > 0 || (int32_t)(now - gLastLearn) > 8000)) {
+                    if (gPrevLevel > 0) SaveColdMemory((uint32_t)gPrevLevel);
                     gKnow = Knowledge();
                     gZones.clear();
                 }
@@ -1191,7 +1547,7 @@ static void HudDraw_hook() {
             float W = (float)rs[RSGLOBAL_WIDTH / 4];
             float H = (float)rs[RSGLOBAL_HEIGHT / 4];
             if (W >= 100.0f && H >= 100.0f && W <= 10000.0f && H <= 10000.0f) {
-                gHudW = W; gHudH = H; gHudLevel = level; gHudPlayer = player;
+                gHudW = W; gHudH = H; gHudLevel = level; gHudPlayer = player; gHudPlayerPtr = player;
             }
         }
     }
@@ -1224,7 +1580,8 @@ ON_MOD_PRELOAD() {
     gCfgDir = aml->GetConfigPath();
     std::string logPath = gCfgDir + "/SAAI64.log";
     gLog = fopen(logPath.c_str(), "w");
-    Log("SAAI64 v0.6.1 (nivel de estrellas corregido: iconos y zona por barrios)");
+    Log("SAAI64 v0.7 (iconos de referencia, sospecha, flechas, busqueda sin ubicacion)");
+    srand((unsigned)time(nullptr));
 
     LoadConfig();
     Log("config: Enabled=%d RequireWitness=%d CallDelayMs=%d MaxCallers=%d WitnessRadius=%.1f CopRadius=%.1f SightArc=%.2f LineOfSight=%d",
@@ -1236,6 +1593,8 @@ ON_MOD_PRELOAD() {
         cfg.icons, cfg.iconSize, cfg.iconRight, cfg.iconTop, cfg.iconGap,
         cfg.searchZone, cfg.searchRadius, cfg.searchAlpha, cfg.radarFit);
     Log("config: DrawMode=%d DebugBox=%d DrawPoint=%d", cfg.drawMode, cfg.debugBox, cfg.drawPoint);
+    Log("config: Suspicion=%d Arrows=%d Search=%d EscalateMs=%d HideMs=%d LoseMs=%d MemoryMs=%d ArrowRadius=%.0f",
+        cfg.suspicion, cfg.arrows, cfg.search, cfg.escalateMs, cfg.hideMs, cfg.loseMs, cfg.memoryMs, cfg.arrowRadius);
 
     gBase = aml->GetLib("libGTASA.so");
     gHandle = aml->GetLibHandle("libGTASA.so");
@@ -1271,6 +1630,16 @@ ON_MOD_PRELOAD() {
         "_ZN9CSprite220IsVertexBufferEmptyEv", OFF_VB_EMPTY);
     VBRender_fn = (VoidVoid_t)FindFn("CSprite2d::RenderVertexBuffer",
         "_ZN9CSprite218RenderVertexBufferEv", OFF_VB_RENDER);
+    SetWanted_fn = (SetWanted_t)FindFn("CWanted::SetWantedLevel",
+        "_ZN7CWanted14SetWantedLevelEi", OFF_SETWANTED);
+    SetWantedNoDrop_fn = (SetWanted_t)FindFn("CWanted::SetWantedLevelNoDrop",
+        "_ZN7CWanted20SetWantedLevelNoDropEi", OFF_SETWANTED_NODROP);
+    CalcScreen_fn = (CalcScreen_t)FindFn("CSprite::CalcScreenCoors",
+        "_ZN7CSprite15CalcScreenCoorsERK5RwV3dPS0_PfS3_bb", OFF_CALCSCREEN);
+    SetLookFlag_fn = (SetLookFlag_t)FindFn("CPed::SetLookFlag",
+        "_ZN4CPed11SetLookFlagEP7CEntitybb", OFF_SETLOOKFLAG);
+    SetLookTimer_fn = (SetLookTimer_t)FindFn("CPed::SetLookTimer",
+        "_ZN4CPed12SetLookTimerEj", OFF_SETLOOKTIMER);
     DrawAreaOnRadar_fn = (DrawArea_t)FindFn("CRadar::DrawAreaOnRadar",
         "_ZN6CRadar15DrawAreaOnRadarERK5CRectRK5CRGBAb", OFF_DRAWAREA);
     RadarW2R_fn = (RadarXform_t)FindFn("CRadar::TransformRealWorldPointToRadarSpace",
