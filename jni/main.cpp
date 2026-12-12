@@ -11,7 +11,7 @@
 #include <string>
 #include <android/log.h>
 
-MYMOD(net.saai.saai64, SAAI64, 0.8, SAAI)
+MYMOD(net.saai.saai64, SAAI64, 0.9, SAAI)
 
 struct CVector { float x, y, z; };
 struct CVector2D { float x, y; };
@@ -142,6 +142,9 @@ static struct {
     int night = 1;
     float darkThreshold = 0.15f;
     float darkFactor = 0.45f;
+    int darkMissPercent = 10;
+    int zoneMinMs = 600000;
+    int zonePerStarMs = 300000;
     int scene = 1;
     int sceneHoldMs = 40000;
     int arrowLOS = 1;
@@ -202,7 +205,7 @@ static char* Trim(char* s) {
 
 static const char* DEFAULT_INI =
     "[General]\n"
-    "Version=10\n"
+    "Version=11\n"
     "Enabled=1\n"
     "\n"
     "[Witness]\n"
@@ -312,8 +315,8 @@ static const char* DEFAULT_INI =
     "NightMode=1\n"
     "; luz por debajo de la cual se considera oscuro\n"
     "DarkThreshold=0.15\n"
-    "; que fraccion de su vista conservan en la oscuridad\n"
-    "DarkFactor=0.45\n"
+    "; probabilidad (%) de que un policia NO te vea de noche en zonas sin luz\n"
+    "DarkMissPercent=10\n"
     "; 1 = la policia se queda un rato en la escena del crimen\n"
     "Scene=1\n"
     "SceneHoldMs=40000\n"    "\n"
@@ -324,6 +327,10 @@ static const char* DEFAULT_INI =
     "Radius=180\n"
     "; opacidad de la zona (0 a 255)\n"
     "Alpha=90\n"
+    "; minutos minimos (en milisegundos) que la zona sigue en rojo buscandote (aunque te vayas lejos)\n"
+    "ZoneMinMs=600000\n"
+    "; milisegundos extra por cada estrella por encima de la primera\n"
+    "ZonePerStarMs=300000\n"
     "; ajuste del tamano del radar si la zona se sale del circulo (1.0 = normal)\n"
     "RadarFit=1.0\n";
 
@@ -344,7 +351,7 @@ static void LoadConfig() {
             char* val = Trim(eq + 1);
             bool secIcons = !strcasecmp(section, "[Icons]");
             bool secZone = !strcasecmp(section, "[SearchZone]");
-            if (!strcasecmp(key, "Version")) current = (atoi(val) >= 10);
+            if (!strcasecmp(key, "Version")) current = (atoi(val) >= 11);
             else if (!strcasecmp(key, "Enabled")) {
                 if (secIcons) cfg.icons = atoi(val);
                 else if (secZone) cfg.searchZone = atoi(val);
@@ -399,7 +406,9 @@ static void LoadConfig() {
             else if (!strcasecmp(key, "ExtraPatrolMs")) cfg.extraPatrolMs = atoi(val);
             else if (!strcasecmp(key, "NightMode")) cfg.night = atoi(val);
             else if (!strcasecmp(key, "DarkThreshold")) cfg.darkThreshold = (float)atof(val);
-            else if (!strcasecmp(key, "DarkFactor")) cfg.darkFactor = (float)atof(val);
+            else if (!strcasecmp(key, "DarkMissPercent")) cfg.darkMissPercent = atoi(val);
+            else if (!strcasecmp(key, "ZoneMinMs")) cfg.zoneMinMs = atoi(val);
+            else if (!strcasecmp(key, "ZonePerStarMs")) cfg.zonePerStarMs = atoi(val);
             else if (!strcasecmp(key, "Scene")) cfg.scene = atoi(val);
             else if (!strcasecmp(key, "SceneHoldMs")) cfg.sceneHoldMs = atoi(val);
             else if (!strcasecmp(key, "PanicFlee")) cfg.panicFlee = atoi(val);
@@ -423,7 +432,7 @@ static void LoadConfig() {
         cfg.hearRadius = 10.0f; cfg.searchWalk = 1; cfg.reportMinMs = 2000; cfg.reportMaxMs = 3000;
         cfg.vehChance = 25; cfg.footChance = 50; cfg.investigate = 1; cfg.investMs = 90000; cfg.patrols = 2;
         cfg.response = 1; cfg.zoneGrow = 70.0f; cfg.extraPatrols = 1; cfg.extraPatrolMs = 30000;
-        cfg.night = 1; cfg.darkThreshold = 0.15f; cfg.darkFactor = 0.45f; cfg.scene = 1; cfg.sceneHoldMs = 40000;
+        cfg.night = 1; cfg.darkThreshold = 0.15f; cfg.darkMissPercent = 10; cfg.zoneMinMs = 600000; cfg.zonePerStarMs = 300000; cfg.scene = 1; cfg.sceneHoldMs = 40000;
         cfg.arrowLOS = 1; cfg.panicFlee = 1; cfg.panicRadius = 40.0f; cfg.fleeTimeMs = 20000;
         FILE* w = fopen(path.c_str(), "w");
         if (w) { fputs(DEFAULT_INI, w); fclose(w); }
@@ -599,6 +608,13 @@ static CVector gLastKnown = { 0, 0, 0 };   // ultima posicion que la policia sab
 // zonas de busqueda: el rectangulo del barrio donde te vieron (se guardan los ultimos 3)
 struct ZoneRect { float x1, y1, x2, y2; char label[9]; };
 static std::vector<ZoneRect> gZones;
+static uint32_t gZoneUntil = 0;   // hasta cuando sigue la zona de busqueda (aunque ya no tengas estrellas)
+static uint32_t gZoneLevel = 1;   // mayor nivel alcanzado en esta busqueda
+
+// minimo 10 minutos; cuanto mas grave el delito, mas dura
+static uint32_t ZoneDurationMs(uint32_t level) {
+    return (uint32_t)cfg.zoneMinMs + (level > 1 ? (level - 1) * (uint32_t)cfg.zonePerStarMs : 0u);
+}
 
 // rectangulo del barrio donde esta el punto (o un cuadrado si el juego no lo da)
 static bool MakeZoneRect(float x, float y, float z, ZoneRect& out) {
@@ -698,6 +714,10 @@ static void Learn(const Snap& s) {
     gLastLearn = GameNow();
     gLastKnown = CVector{ s.x, s.y, s.z };
     AddZoneAt(s.x, s.y, s.z);
+    {
+        uint32_t until = GameNow() + ZoneDurationMs(1);
+        if ((int32_t)(until - gZoneUntil) > 0) gZoneUntil = until;
+    }
     if (s.weapon) gKnow.weapon = true;
     if (s.inVeh && s.veh) { gKnow.vehicle = true; gKnow.vehPtr = s.veh; }
     if (s.clothesOk) {
@@ -853,13 +873,14 @@ struct ColdMemory {
 static ColdMemory gCold;
 
 static void SaveColdMemory(uint32_t level) {
-    if (gZones.empty() || cfg.memoryMs <= 0) return;
+    if (gZones.empty()) return;
+    uint32_t now = GameNow();
     gCold.valid = true;
     gCold.zones = gZones;
     gCold.know = gKnow;
-    gCold.level = level;
-    gCold.until = GameNow() + (uint32_t)cfg.memoryMs;
-    LogC("[policia] te perdieron; la zona recuerda tu descripcion por %d s", cfg.memoryMs / 1000);
+    gCold.level = level > gZoneLevel ? level : gZoneLevel;
+    gCold.until = ((int32_t)(gZoneUntil - now) > 0) ? gZoneUntil : now + (uint32_t)cfg.memoryMs;
+    LogC("[policia] te perdieron; la zona sigue buscandote %d s mas", (int)((int32_t)(gCold.until - now) / 1000));
 }
 
 // tiradas de "te reconocen o no" por policia y por apariencia
@@ -898,11 +919,14 @@ static int CalcSuspicion(const uint8_t* player) {
     return s;
 }
 
+static bool PedSeesPlayer(uint8_t* p, void* player, const CVector& pp);
+static bool gDarkNow = false;
+
 static bool CanSeeFrom(uint8_t* p, void* player, const CVector& pp, float radius) {
     CVector wp; GetPos(p, wp);
     float dx = wp.x - pp.x, dy = wp.y - pp.y, dz = wp.z - pp.z;
     if (dx * dx + dy * dy + dz * dz > radius * radius) return false;
-    if (CanSeeEntity_fn && !CanSeeEntity_fn(p, player, cfg.sightArc)) return false;
+    if (!PedSeesPlayer(p, player, pp)) return false;
     if (cfg.lineOfSight && LineOfSight_fn) {
         CVector a = { wp.x, wp.y, wp.z + 0.6f };
         CVector b = { pp.x, pp.y, pp.z + 0.6f };
@@ -916,6 +940,25 @@ static bool IsNightTime() {
     if (!gBase) return false;
     unsigned h = *(const uint8_t*)(gBase + OFF_CLOCK_HOURS);
     return h >= 21 || h < 5;
+}
+
+// vista propia (de noche el juego casi nunca deja que te vean): el jugador esta dentro del angulo de vision del peaton
+static bool OwnArcSees(uint8_t* p, const CVector& pp, float arc) {
+    const uint8_t* mat = *(const uint8_t* const*)(p + PLACEABLE_MAT);
+    if (!mat) return false;
+    const float* f = (const float*)(mat + 16);   // vector "adelante" de la matriz
+    CVector wp; GetPos(p, wp);
+    float dx = pp.x - wp.x, dy = pp.y - wp.y;
+    float d = sqrtf(dx * dx + dy * dy);
+    if (d < 0.5f) return true;
+    float fl = sqrtf(f[0] * f[0] + f[1] * f[1]);
+    if (fl < 0.1f) return false;
+    return (f[0] * dx + f[1] * dy) / (fl * d) > cosf(arc * 0.5f);
+}
+
+static bool PedSeesPlayer(uint8_t* p, void* player, const CVector& pp) {
+    if (CanSeeEntity_fn && CanSeeEntity_fn(p, player, cfg.sightArc)) return true;
+    return IsNightTime() && OwnArcSees(p, pp, cfg.sightArc);
 }
 
 static float PlayerLight(const CVector& pp) {
@@ -1172,9 +1215,8 @@ static void Escape(const uint8_t* player, uint32_t level) {
     SetBackOff(player, false);
     if (w && SetWanted_fn) SetWanted_fn(w, 0);
     gKnow = Knowledge();
-    gZones.clear();
     gReport.active = false;
-    LogC("[policia] saliste de la zona sin que te vieran: te quitan las estrellas");
+    LogC("[policia] saliste de la zona sin que te vieran: te quitan las estrellas (la zona sigue en rojo)");
 }
 
 static void UpdatePolice() {
@@ -1193,6 +1235,18 @@ static void UpdatePolice() {
     if (level > 0 && prevLevel == 0) { gLastSeen = now; gPatrolsSent = 0; gLastExtraPatrol = now; }
     prevLevel = level;
 
+    // la zona de busqueda sigue visible aunque te vayas o pierdas las estrellas, durante 10 minutos como minimo
+    if (level > 0) {
+        if (level > gZoneLevel) gZoneLevel = level;
+        uint32_t until = now + ZoneDurationMs(gZoneLevel);
+        if ((int32_t)(until - gZoneUntil) > 0) gZoneUntil = until;
+    } else if (!gZones.empty() && (int32_t)(now - gZoneUntil) >= 0) {
+        gZones.clear();
+        gZoneLevel = 1;
+        gCold.valid = false;
+        LogC("[policia] la zona de busqueda termino");
+    }
+
     ProcessPatrolQueue(now);
 
     int sus = CalcSuspicion(player);
@@ -1210,7 +1264,8 @@ static void UpdatePolice() {
             Log("[noche] luz=%.3f oscuro=%d", lv, (int)dark);
         }
     }
-    float seeR = dark ? cfg.copRadius * cfg.darkFactor : cfg.copRadius;
+    gDarkNow = dark;
+    float seeR = cfg.copRadius;
 
     if (gCold.valid && (int32_t)(now - gCold.until) >= 0) gCold.valid = false;
     bool inCold = (level == 0 && !gInvest.active && gCold.valid && PointInZones(gCold.zones, pp.x, pp.y, 0.0f));
@@ -1229,6 +1284,8 @@ static void UpdatePolice() {
         float dx = cp.x - pp.x, dy = cp.y - pp.y, dz = cp.z - pp.z;
         float dist = sqrtf(dx * dx + dy * dy + dz * dz);
         bool sees = CanSeeFrom(p, player, pp, seeR);
+        // de noche en zonas sin luz hay una pequena probabilidad de que no te vean
+        if (sees && dark && !RollFor(i, fl, 0x4E1647u, now, 100 - cfg.darkMissPercent)) sees = false;
         bool aware = sees || dist <= cfg.hearRadius;   // a menos de unos metros te notan aunque haya una pared
 
         if (sees) {
@@ -1309,7 +1366,7 @@ static void UpdatePolice() {
         s3Since = 0;
     }
 
-    bool ours = !gZones.empty() || gKnow.weapon || gKnow.vehicle || gKnow.attire || gKnow.appearance;
+    bool ours = gKnow.weapon || gKnow.vehicle || gKnow.attire || gKnow.appearance;
     if (level > 0 && ours) {
         bool recentLearn = (int32_t)(now - gLastLearn) < 1500;
         if (recentLearn) {
@@ -1460,12 +1517,13 @@ static void RegisterCrime_hook(void* self, int type, const CVector& pos, uint64_
         float d2 = dx * dx + dy * dy + dz * dz;
         float r = isCop ? cfg.copRadius : cfg.witnessRadius;
         if (d2 > r * r) continue;
-        if (CanSeeEntity_fn && !CanSeeEntity_fn(p, player, cfg.sightArc)) continue;
+        if (!PedSeesPlayer(p, player, pp)) continue;
         if (cfg.lineOfSight && LineOfSight_fn) {
             CVector a = { wp.x, wp.y, wp.z + 0.6f };
             CVector b = { pp.x, pp.y, pp.z + 0.6f };
             if (!LineOfSight_fn(a, b, true, false, false, false, false, false, false)) continue;
         }
+        if (isCop && gDarkNow && !RollFor(i, fl, 0x4E1647u, GameNow(), 100 - cfg.darkMissPercent)) continue;
         if (isCop) { copSees = true; break; }
         found[nFound] = i; foundFlag[nFound] = fl; foundDist[nFound] = sqrtf(d2); nFound++;
     }
@@ -1817,9 +1875,9 @@ static void DrawSearchZones(bool inMenu) {
     if (gInvest.active && !gInvest.zones.empty()) {
         zs = &gInvest.zones;
         base = CRGBA{ 20, 55, 150, 255 };
-    } else if (gPrevLevel > 0 && !gZones.empty()) {
+    } else if (!gZones.empty() && (gPrevLevel > 0 || (int32_t)(GameNow() - gZoneUntil) < 0)) {
         zs = &gZones;
-        margin = ZoneMargin((uint32_t)gPrevLevel);
+        margin = ZoneMargin(gPrevLevel > (int)gZoneLevel ? (uint32_t)gPrevLevel : gZoneLevel);
     }
     if (!zs) return;
     for (size_t i = 0; i < zs->size(); i++) {
@@ -1879,23 +1937,25 @@ static bool DrawPoliceIcons(const uint8_t* player, float W, float H, uint32_t le
     return true;
 }
 
-// ---------- flechas sobre la cabeza (en forma de corazon, como en GTA 6) ----------
-static const int HEART_N = 14;
-static const float HEART[14][4] = {
-    { -0.723f, -0.158f, 0.161f, 0.726f },
-    { -0.877f, 0.881f, 0.000f, 0.000f },
-    { -0.954f, 0.958f, 0.000f, 0.000f },
-    { -0.989f, 0.993f, 0.000f, 0.000f },
-    { -0.996f, 1.000f, 0.000f, 0.000f },
-    { -0.982f, 0.986f, 0.000f, 0.000f },
-    { -0.947f, 0.951f, 0.000f, 0.000f },
-    { -0.891f, 0.895f, 0.000f, 0.000f },
-    { -0.818f, 0.821f, 0.000f, 0.000f },
-    { -0.719f, 0.723f, 0.000f, 0.000f },
-    { -0.596f, 0.600f, 0.000f, 0.000f },
-    { -0.442f, 0.446f, 0.000f, 0.000f },
-    { -0.256f, 0.260f, 0.000f, 0.000f },
-    { -0.056f, 0.060f, 0.000f, 0.000f },
+// ---------- flechas sobre la cabeza (en forma de flecha ancha con muesca, como el dibujo) ----------
+static const int HEART_N = 16;
+static const float HEART[16][4] = {
+    { 0.000f, 0.000f, 0.000f, 0.000f },
+    { -1.000f, -0.801f, 0.801f, 1.000f },
+    { -1.000f, -0.517f, 0.517f, 1.000f },
+    { -1.000f, -0.233f, 0.233f, 1.000f },
+    { -1.000f, 1.000f, 0.000f, 0.000f },
+    { -1.000f, 1.000f, 0.000f, 0.000f },
+    { -1.000f, 1.000f, 0.000f, 0.000f },
+    { -1.000f, 1.000f, 0.000f, 0.000f },
+    { -1.000f, 1.000f, 0.000f, 0.000f },
+    { -1.000f, 1.000f, 0.000f, 0.000f },
+    { -0.905f, 0.905f, 0.000f, 0.000f },
+    { -0.740f, 0.740f, 0.000f, 0.000f },
+    { -0.576f, 0.576f, 0.000f, 0.000f },
+    { -0.411f, 0.411f, 0.000f, 0.000f },
+    { -0.247f, 0.247f, 0.000f, 0.000f },
+    { -0.082f, 0.082f, 0.000f, 0.000f },
 };
 
 static void DrawHeartLayer(float cx, float cy, float halfW, float H, float scale, const CRGBA& c) {
@@ -1904,7 +1964,8 @@ static void DrawHeartLayer(float cx, float cy, float halfW, float H, float scale
     for (int r = 0; r < HEART_N; r++) {
         float y0 = top + rh * (float)r;
         float y1 = y0 + rh + 0.6f;
-        FillRect(cx + HEART[r][0] * halfW * scale, y0, cx + HEART[r][1] * halfW * scale, y1, c);
+        if (HEART[r][1] > HEART[r][0])
+            FillRect(cx + HEART[r][0] * halfW * scale, y0, cx + HEART[r][1] * halfW * scale, y1, c);
         if (HEART[r][3] > HEART[r][2])
             FillRect(cx + HEART[r][2] * halfW * scale, y0, cx + HEART[r][3] * halfW * scale, y1, c);
     }
@@ -1913,7 +1974,7 @@ static void DrawHeartLayer(float cx, float cy, float halfW, float H, float scale
 // azul brillante para policias, amarilla para testigos que llaman; borde claro difuminado
 // (si "flash", el borde se pone blanco: asi parpadea segun lo sospechoso que pareces)
 static void DrawArrow(float cx, float tipY, float sz, bool yellow, bool flash) {
-    CRGBA fill   = yellow ? CRGBA{ 250, 196, 20, 255 } : CRGBA{ 30, 105, 240, 255 };
+    CRGBA fill   = yellow ? CRGBA{ 250, 196, 20, 255 } : CRGBA{ 55, 120, 245, 255 };
     CRGBA border = yellow ? CRGBA{ 255, 240, 150, 245 } : (flash ? CRGBA{ 255, 255, 255, 250 } : CRGBA{ 140, 200, 255, 245 });
     CRGBA glow   = yellow ? CRGBA{ 255, 230, 110, 255 } : (flash ? CRGBA{ 235, 245, 255, 255 } : CRGBA{ 110, 185, 255, 255 });
     float H = sz, halfW = sz * 0.58f;
@@ -2030,11 +2091,10 @@ static void HudDraw_hook() {
             uint32_t now = GameNow();
             if (level == 0) {
                 // lo que sabe la policia se borra al perder las estrellas (o si nunca llegaron a subir)
-                bool any = gKnow.weapon || gKnow.vehicle || gKnow.attire || gKnow.appearance || !gZones.empty();
+                bool any = gKnow.weapon || gKnow.vehicle || gKnow.attire || gKnow.appearance;
                 if (any && (gPrevLevel > 0 || (int32_t)(now - gLastLearn) > 8000)) {
                     if (gPrevLevel > 0) SaveColdMemory((uint32_t)gPrevLevel);
-                    gKnow = Knowledge();
-                    gZones.clear();
+                    gKnow = Knowledge();   // la zona de busqueda se queda (ya no hay estrellas ni iconos)
                 }
             }
             gPrevLevel = (int)level;
@@ -2075,7 +2135,7 @@ ON_MOD_PRELOAD() {
     gCfgDir = aml->GetConfigPath();
     std::string logPath = gCfgDir + "/SAAI64.log";
     gLog = fopen(logPath.c_str(), "w");
-    Log("SAAI64 v0.8 (investigacion, patrullas, busqueda a pie, flechas corazon, noche)");
+    Log("SAAI64 v0.9 (zona 10 min o mas, flecha nueva, noche 10 %%)");
     srand((unsigned)time(nullptr));
 
     LoadConfig();
@@ -2094,6 +2154,7 @@ ON_MOD_PRELOAD() {
         cfg.investigate, cfg.investMs, cfg.patrols, cfg.response, cfg.extraPatrols, cfg.zoneGrow, cfg.night, cfg.scene, cfg.searchWalk);
     Log("config: PanicFlee=%d PanicRadius=%.0f FleeTimeMs=%d VehicleChance=%d FootChance=%d ArrowLOS=%d",
         cfg.panicFlee, cfg.panicRadius, cfg.fleeTimeMs, cfg.vehChance, cfg.footChance, cfg.arrowLOS);
+    Log("config: ZoneMinMs=%d ZonePerStarMs=%d DarkMissPercent=%d", cfg.zoneMinMs, cfg.zonePerStarMs, cfg.darkMissPercent);
 
     gBase = aml->GetLib("libGTASA.so");
     gHandle = aml->GetLibHandle("libGTASA.so");
